@@ -43,10 +43,18 @@ READ_ONLY = frozenset({
     "get_assembly_bounding_box", "get_custom_properties", "list_configurations", "shell_check",
     "release_ui", "flow_goals", "flow_info", "render_view", "section_view", "section_profile",
     "read_sketches", "find_faces", "find_edges", "list_external_refs", "api_search", "count_closable",
+    "sw_context", "sw_batch_check",
 })
 
 # Tools that switch the current document: ownership is checked on the document they act on, not before.
 SWITCHERS = frozenset({"new_part", "new_assembly", "open_part", "open_assembly", "activate_document"})
+
+# Calls that run other tools as their steps (a plan): each step is checked and claims its
+# document by itself, so the call as a whole neither checks nor claims - a plan that only
+# reads another session's document must not take it over.
+STEPWISE = frozenset({"sw_batch"})
+# How long a document claimed inside one outer call stays claimed without writing the file again.
+CLAIM_KEEP_S = 60.0
 
 # COM HRESULTs after which SolidWorks' state cannot be trusted
 FAULTS = {
@@ -66,7 +74,8 @@ BUSY_FAIL_S = float(os.environ.get("SWMCP_BUSY_FAIL_S", "20"))
 
 _ORIGINAL = {}
 _state_lock = threading.Lock()
-_state = {"tool": None, "since": None, "doc": None, "calls": 0, "faults": 0, "releases": 0,
+_nest = threading.local()   # depth: guarded calls running inside one another on this thread; claims
+_state = {"tool": None, "since": None, "doc": None, "step": None, "calls": 0, "faults": 0, "releases": 0,
           "last_fault": None, "last_release": None, "quarantine": None, "sw_pid": None,
           # last_call: the last FINISHED call {tool, doc, at, ts, ok, error}; lost: what to tell the
           # next caller after SolidWorks went away and a new one was attached (said once)
@@ -88,7 +97,8 @@ def busy_error() -> str | None:
     """A readable refusal when the COM thread has been busy longer than BUSY_FAIL_S."""
     s = state()
     if s["tool"] and s.get("running_s", 0) > BUSY_FAIL_S:
-        return (f"SolidWorks is busy: '{s['tool']}' on '{s['doc']}' has been running {s['running_s']:.0f}s. "
+        step = f" (now at its step '{s['step']}')" if s.get("step") else ""
+        return (f"SolidWorks is busy: '{s['tool']}' on '{s['doc']}' has been running {s['running_s']:.0f}s{step}. "
                 "Try again later; server_health shows when it is free. If SolidWorks itself is computing "
                 "(a shell, a loft), it cannot be interrupted from here.")
     return None
@@ -559,8 +569,17 @@ def _run_guarded(self, fn, *args, **kwargs):
 def _guarded(self, fn, *args, **kwargs):
     tool = journal.tool_name(fn)
     read_only = tool in READ_ONLY
-    _lock.acquire(tool, LOCK_WAIT_S)
-    _set(tool=tool, since=time.time(), doc=_title(self), calls=_state["calls"] + 1)
+    # A call made from inside another one on this thread (a step of a plan, a tool called by a
+    # script): the lock is held, CommandInProgress is set and the UI is still - by the outer
+    # call, which also undoes them. Taking them again would hand them back in the middle.
+    depth = getattr(_nest, "depth", 0)
+    if depth:
+        _set(step=tool, calls=_state["calls"] + 1)
+    else:
+        _lock.acquire(tool, LOCK_WAIT_S)
+        _nest.claims = {}
+        _set(tool=tool, since=time.time(), doc=_title(self), step=None, calls=_state["calls"] + 1)
+    _nest.depth = depth + 1
     try:
         if read_only:
             self._reattach_if_gone()
@@ -593,9 +612,11 @@ def _guarded(self, fn, *args, **kwargs):
                     except Exception:  # noqa: BLE001 - the link died during the read: nothing to restore
                         pass
         _check_quarantine(self, tool)
-        if tool not in SWITCHERS:
+        claims = getattr(_nest, "claims", None) or {}
+        if tool not in SWITCHERS and tool not in STEPWISE and _title(self) not in claims:
             check_owner(_title(self), tool)
-        _clear_stale_flag(self)
+        if not depth:
+            _clear_stale_flag(self)
         # CommandInProgress BEFORE upstream's snapshot: with the rollback bar inside the
         # tree that snapshot reads every feature name, 20.7 s without the flag on a
         # 205-feature part against 0.3 s with it (measured 2026-11-16).
@@ -622,7 +643,8 @@ def _guarded(self, fn, *args, **kwargs):
                 # A refusal (a tool's own SolidWorksError) leaves upstream's restore intact:
                 # the full release walks every open document, 5-7 s with 48 of them open,
                 # so it runs only when something really is still switched off.
-                if not isinstance(exc, SolidWorksError) or hresult in FAULTS or _left_frozen(self):
+                # Inside another call a refusal leaves the UI to the outer one (still, on purpose).
+                if not isinstance(exc, SolidWorksError) or hresult in FAULTS or (not depth and _left_frozen(self)):
                     release_ui(self)
             except Exception:  # noqa: BLE001 - the original error is what the caller needs
                 pass
@@ -635,13 +657,24 @@ def _guarded(self, fn, *args, **kwargs):
                     "until it is restarted; save nothing from it. Do not repeat this operation on this geometry "
                     "without changing its inputs.") from exc
             raise
-        claim(_title(self), tool)
-        if tool in HEAVY and isinstance(result, dict):
+        if tool not in STEPWISE:
+            title, now = _title(self), time.time()
+            claims = getattr(_nest, "claims", None)
+            if claims is None or now - claims.get(title, 0.0) > CLAIM_KEEP_S:
+                claim(title, tool)
+                if claims is not None and title:
+                    claims[title] = now
+        if tool in HEAVY and not depth and isinstance(result, dict):
             _note_load(self, result)
         return result
     finally:
-        _set(tool=None, since=None)
-        _lock.release()
+        _nest.depth = depth
+        if depth:
+            _set(step=None)
+        else:
+            _nest.claims = None
+            _set(tool=None, since=None, step=None)
+            _lock.release()
 
 
 DOCS_WARN = int(os.environ.get("SWMCP_DOCS_WARN", "30"))
