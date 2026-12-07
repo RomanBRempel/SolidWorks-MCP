@@ -43,7 +43,11 @@ NIK_TYPELIB = ("{CB182AE6-7258-43F3-B058-25ACFBD58535}", 0, 1, 0)
 FEATURE_TYPES = {2: "boundary_condition", 3: "surface_source", 4: "volume_source", 5: "rotating_region",
                  8: "solid_material", 11: "fluid_subdomain", 12: "surface_goal", 13: "volume_goal",
                  14: "local_mesh"}
-BOUNDARY_CONDITION, SURFACE_GOAL = 2, 12
+BOUNDARY_CONDITION, SURFACE_GOAL, LOCAL_MESH = 2, 12, 14
+# nikParametersTypes_e of a local mesh's "Refining cells" levels; nikFTR_topology for SetCuboid
+LOCAL_MESH_LEVELS = {"fluid": 67, "solid": 68, "partial": 69}
+P_ADJUST_CHANNELS = 82
+FTR_TOPOLOGY = 0
 P_BC_TYPE, P_MESH_LEVEL, P_GAP = 41, 7, 8
 DOMAIN = {"xmin": 1, "xmax": 2, "ymin": 3, "ymax": 4, "zmin": 5, "zmax": 6}  # nikComputationalDomain*
 P_PRESSURE, P_TEMPERATURE, P_VX, P_VY, P_VZ = 9, 10, 11, 12, 13
@@ -297,7 +301,8 @@ class Flow:
         """Delete the items a template brought along that hold no geometry of THIS model -
         or, when every one of them claims references and the project still does not
         rebuild, all of them: they came with the template, not from this model."""
-        items = self.face_bound(proj)
+        # a local mesh on a box holds no geometry and belongs to the setup, not to the model
+        items = [(f, names) for f, names in self.face_bound(proj) if f.Type != LOCAL_MESH]
         loose = [(f, names) for f, names in items if not names] or items
         dropped = []
         for f, names in loose:
@@ -393,6 +398,55 @@ class Flow:
         if request.get("calculate") is not None and g.SetValueToCalculate(request["calculate"]) != NO_ERROR:
             raise Refused("Flow refused that value to calculate (min/max/average/bulk_average) for this goal.")
         return self._place(proj, f, request.get("name"))
+
+    def add_local_mesh(self, request: dict) -> dict:
+        """A local mesh on a box (metres, model coordinates): the documented NIK route - a
+        temporary local-mesh item, its refinement levels, ITopologyBasedFeature.SetCuboid."""
+        proj = self.project()
+        f = self.wrap(proj.CreateTemporaryFeature(LOCAL_MESH), "IFeature")
+        for kind, value in (request.get("levels") or {}).items():
+            self.set(f, LOCAL_MESH_LEVELS[kind], value, f"the {kind} refinement level", integer=True)
+        if request.get("channels") is not None:
+            self.set_bool(f, P_ADJUST_CHANNELS, request["channels"], "the channel refinement switch")
+        box = request["box"]
+        topo = self.wrap(f.GetInterface("ITopologyBasedFeature"), "ITopologyBasedFeature")
+        if not topo.SetCuboid(FTR_TOPOLOGY, *(float(box[k]) for k in ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax"))):
+            raise Refused("Flow refused the box of the local mesh (SetCuboid answered False).")
+        if request.get("name"):
+            f.SetName(request["name"])
+        offset = log_offset()
+        if not proj.AddTemporaryFeature(f):
+            raise Refused("Flow did not add the local mesh to the project.")
+        reply = {"name": f.Name, "box_m": box, "levels": self.local_levels(f), "features": self.features(proj)}
+        if request.get("name") and f.Name != request["name"]:
+            reply["name_refused"] = f"Flow kept its own name instead of '{request['name']}' (in use, or not allowed)."
+        reply["parameters"] = self.parameter_types(f)
+        warnings = log_warnings(offset)
+        if warnings:
+            reply["warnings"] = warnings
+        return reply
+
+    def local_levels(self, f) -> dict:
+        return {kind: self.read(f, ptype, integer=True) for kind, ptype in LOCAL_MESH_LEVELS.items()}
+
+    def set_bool(self, owner, kind: int, value: bool, label: str):
+        p = self.parameter(owner, kind)
+        code = p.SetBoolValue(bool(value))
+        if code != NO_ERROR:
+            raise Refused(f"Flow refused {label} = {value} (error {code}).")
+
+    def parameter_types(self, owner) -> list:
+        """The nikParametersTypes_e of every parameter an item has (what can be set on it)."""
+        pf = owner.GetInterface("IParametrizedFeature")
+        if pf is None:
+            return []
+        out = []
+        e = self.wrap(pf, "IParametrizedFeature").EnumParameters()
+        p = e.Next() if e is not None else None
+        while p is not None:
+            out.append(int(self.wrap(p, "IParameter").Type))
+            p = e.Next()
+        return out
 
     def _place(self, proj, f, name) -> dict:
         topo = self.wrap(f.GetInterface("ITopologyBasedFeature"), "ITopologyBasedFeature")
@@ -657,7 +711,7 @@ class Flow:
             return None
 
 
-OPS = ("create_project", "add_boundary_condition", "add_goal", "set_conditions", "set_domain", "settings",
+OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "set_conditions", "set_domain", "settings",
        "activate", "clone", "delete", "solve", "goals", "info", "prepare")
 
 CLAIM_FILE = "mcp_owner.json"

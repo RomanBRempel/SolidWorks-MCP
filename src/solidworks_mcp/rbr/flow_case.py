@@ -56,6 +56,9 @@ MESH = ROOT + "BaseMeshSettings[0]/"
 AXES = ("x", "y", "z")
 # ComputationalDomainSize is "xmin ymin zmin xmax ymax zmax"
 DOMAIN_ORDER = ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")
+# ComputationalDomainSidesBCTypes: one code per face of the domain (0 = the default condition)
+SIDES_BC_ORDER = DOMAIN_ORDER
+SIDE_BC_NAMES = {0: "default"}
 MESH_SCALARS = (
     "Nx", "Ny", "Nz", "CaptureLevel", "CellPerGap", "ChannelRefinementMethod", "EnableThinChannelRefinement",
     "MaxThinChannelRefinementLevel", "EnableMaximumChannelsThickness", "MaximumChannelsThickness",
@@ -211,12 +214,65 @@ def intervals_of(lines, tolerance: float = 1e-6) -> list:
     return out
 
 
+SIDES_BC = ROOT + "ComputationalDomainSidesBCTypes"
+_LOCAL_MESH = re.compile(r"LocalMesh|Local_Mesh", re.I)
+
+
+def domain_bc_of(flat: dict) -> dict:
+    """The condition on each face of the computational domain, {xmin: 'default' | 'symmetry'
+    | 'type <n>', ...}; {} when the file does not say."""
+    codes = _numbers(flat.get(SIDES_BC))
+    if len(codes) != 6:
+        return {}
+    return {side: SIDE_BC_NAMES.get(code, f"type {code}") for side, code in zip(SIDES_BC_ORDER, codes)}
+
+
+def has_domain_bc(flat: dict) -> bool:
+    return any(c != 0 for c in _numbers(flat.get(SIDES_BC)))
+
+
+def local_mesh_entries(flat: dict) -> dict:
+    """The settings entries of the local meshes outside the base mesh block; none (not even
+    the empty lists every file has) when the project has no local mesh."""
+    out = {}
+    for k, v in flat.items():
+        if not k.startswith(ROOT) or k.startswith(MESH) or not _LOCAL_MESH.search(k[len(ROOT):]):
+            continue
+        if VOLATILE.search(k) or not str(v).strip() or (k.endswith("@size") and str(v).strip() == "0"):
+            continue
+        out[k] = v
+    return out
+
+
+def local_meshes_of(flat: dict) -> dict:
+    """The local meshes as the solver has them: their settings entries, paths from settings/."""
+    return {k[len(ROOT):]: v for k, v in sorted(local_mesh_entries(flat).items())}
+
+
+def extras_of(flat: dict) -> dict:
+    """What a project has beyond the plain setup, for people to read: {domain_bc} when a face
+    of the domain is not the default (symmetry), {local_meshes} when it has local meshes."""
+    out = {}
+    if has_domain_bc(flat):
+        out["domain_bc"] = domain_bc_of(flat)
+    meshes = local_meshes_of(flat)
+    if meshes:
+        out["local_meshes"] = meshes
+    return out
+
+
 def mesh_keys(flat: dict) -> dict:
-    """The flat entries that decide the mesh (what check_case(scope='mesh') compares)."""
+    """The flat entries that decide the mesh (what check_case(scope='mesh') compares).
+
+    The domain's face conditions and the local meshes join only when a project has them, so
+    the mesh fingerprint of a run without either is what it always was."""
     keep = {k: v for k, v in flat.items() if k.startswith(MESH)}
     for key in GLOBAL_MESH_KEYS + ("ComputationalDomainSize",):
         if ROOT + key in flat:
             keep[ROOT + key] = flat[ROOT + key]
+    if has_domain_bc(flat):
+        keep[SIDES_BC] = flat[SIDES_BC]
+    keep.update(local_mesh_entries(flat))
     return keep
 
 
@@ -468,6 +524,7 @@ def make_case(flat: dict, name: str, folder: str | None = None, note: str | None
                    "iterations": (info.get("telemetry") or {}).get("iteration"),
                    "goals": stats},
         "mesh": mesh_of(flat),
+        **extras_of(flat),
         "conditions": conditions_of(flat),
         "settings": {k[len(ROOT):]: v for k, v in sorted(stable(flat).items()) if k.startswith(ROOT)},
     }
@@ -627,6 +684,7 @@ def result_record(folder: str, case: dict | None = None, geometry: dict | None =
         "cpu_time_s": telemetry.get("cpu_time_solver_total"),
         "fingerprint": {"settings": fingerprint(flat), "mesh": fingerprint(flat, "mesh")},
         "mesh": mesh_of(flat),
+        **extras_of(flat),
         "conditions": conditions_of(flat),
         "goals": goals,
     }

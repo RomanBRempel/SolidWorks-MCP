@@ -173,6 +173,37 @@ def domain_values(domain_m) -> dict:
     return out
 
 
+LOCAL_LEVEL_KINDS = ("fluid", "solid", "partial")
+MAX_REFINEMENT_LEVEL = 9
+
+
+def local_box(box_m) -> dict:
+    """A local mesh's box: all six sides, the shapes domain_m takes, min < max."""
+    box = domain_values(box_m) if box_m is not None else {}
+    missing = [k for k in DOMAIN_KEYS if k not in box]
+    if missing:
+        raise SolidWorksError(f"box_m needs all six sides (missing {missing}): {DOMAIN_HELP.replace('domain_m', 'box_m')}")
+    return {k: box[k] for k in DOMAIN_KEYS}
+
+
+def local_levels(level=None, fluid=None, solid=None, partial=None) -> dict:
+    """{fluid, solid, partial}: Flow's levels of refining cells in the box (0 = none, up to 9);
+    `level` sets the three at once, a named one overrides it."""
+    out = {}
+    for kind, value in zip(LOCAL_LEVEL_KINDS, (fluid, solid, partial)):
+        chosen = value if value is not None else level
+        if chosen is None:
+            continue
+        if isinstance(chosen, bool) or not isinstance(chosen, (int, float)) or chosen != int(chosen) \
+                or not 0 <= int(chosen) <= MAX_REFINEMENT_LEVEL:
+            raise SolidWorksError(f"The {kind} refinement level is a whole number 0..{MAX_REFINEMENT_LEVEL}.")
+        out[kind] = int(chosen)
+    if not out:
+        raise SolidWorksError("Give level (fluid, solid and partial cells at once) or fluid_level / solid_level / "
+                              "partial_level: Flow's levels of refining cells, 0..9.")
+    return out
+
+
 def min_gap(min_gap_mm) -> float | None:
     """Minimum gap size in metres for Flow, from mm."""
     if min_gap_mm is None:
@@ -432,6 +463,26 @@ def flow_add_boundary_condition(session, kind: str, faces, value: float | None =
     reply = _with_selection(session, faces, request)
     if value_param is not None:
         reply["value_unit"] = BC_UNITS[value_param]
+    return reply
+
+
+def flow_add_local_mesh(session, box_m, level: int | None = None, name: str | None = None,
+                        fluid_level: int | None = None, solid_level: int | None = None,
+                        partial_level: int | None = None, channels: bool | None = None) -> dict:
+    """A local mesh on a box of model coordinates (m), checked by reading the solver's settings back."""
+    box = local_box(box_m)
+    levels = local_levels(level, fluid_level, solid_level, partial_level)
+    reply = _call(session, _request(session, "add_local_mesh", box=box, levels=levels, name=name,
+                                    channels=None if channels is None else bool(channels)), WORKER_TIMEOUT_S)
+    try:
+        config = _call(session, _request(session, "prepare")).get("config")
+        flat = flow_case.read_config(config) if config else None
+    except (SolidWorksError, flow_case.CaseError) as exc:
+        reply["solver_check"] = f"not read: {exc}"
+        return reply
+    if flat is not None:
+        reply["solver_local_meshes"] = flow_case.local_meshes_of(flat)
+        reply["fingerprint"] = {"settings": flow_case.fingerprint(flat), "mesh": flow_case.fingerprint(flat, "mesh")}
     return reply
 
 

@@ -1540,6 +1540,22 @@ def register(server) -> None:
         return await _timed(flow.flow_add_goal, session, kind, faces, value, name, timeout_s=330)
 
     @mcp.tool()
+    async def flow_add_local_mesh(box_m: dict | list, level: int | None = None, name: str | None = None,
+                                  fluid_level: int | None = None, solid_level: int | None = None,
+                                  partial_level: int | None = None, channels: bool | None = None) -> dict:
+        """Add a local mesh to the active Flow project: a box of model coordinates in metres,
+        box_m {'x': [min, max], 'y': [...], 'z': [...]} or [xmin, xmax, ymin, ymax, zmin, zmax]
+        (all six sides), and its refinement - Flow's levels of refining cells inside the box,
+        0..9: level sets fluid, solid and partial cells at once, fluid_level / solid_level /
+        partial_level override one. channels: switch the local channel refinement on / off
+        (None leaves Flow's default). Then Flow writes the solver's settings file and the reply
+        shows the local mesh as the solver has it (solver_local_meshes) and the fingerprints:
+        a local mesh is part of the mesh fingerprint, of a case made from the project
+        (flow_case_from_project) and of every project flow_create_from_case makes from it."""
+        return await _timed(flow.flow_add_local_mesh, session, box_m, level, name, fluid_level, solid_level,
+                            partial_level, channels, timeout_s=660)
+
+    @mcp.tool()
     async def flow_set_conditions(velocity_mps: list | None = None, pressure_pa: float | None = None,
                                   temperature_k: float | None = None, mesh_level: int | None = None,
                                   domain_m: dict | list | None = None, min_gap_mm: float | None = None) -> dict:
