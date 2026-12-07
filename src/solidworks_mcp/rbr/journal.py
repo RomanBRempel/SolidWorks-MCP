@@ -188,6 +188,8 @@ def _run_guarded(self, fn, *args, **kwargs):
     entry = {"ts": _dt.datetime.now().isoformat(timespec="milliseconds"), "pid": os.getpid(), "tool": tool_name(fn),
              **describe_args(fn, args, kwargs)}
     nested = getattr(_notes, "open", False)
+    # a call inside another one (a step of a plan) must not take the outer call's notes with it
+    outer_before = getattr(_notes, "before", None) if nested else None
     _notes.open, _notes.before, _notes.after = True, None, None
     before = None if GUARDED else tree_state(self)
     try:
@@ -205,6 +207,8 @@ def _run_guarded(self, fn, *args, **kwargs):
         before = before or _notes.before
         after = _notes.after or tree_state(self)
         _notes.open = nested
+        if nested:
+            _notes.before, _notes.after = outer_before, None
         entry["ms"] = round((time.perf_counter() - t0) * 1000, 1)
         entry["doc"] = (after or before or {}).get("title")
         if before and after and before["title"] == after["title"]:

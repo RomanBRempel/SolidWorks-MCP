@@ -11,26 +11,31 @@ instead of `solidworks-mcp`.
 import asyncio
 import functools
 import os
+import threading
 import time
+import uuid
 
 from ..errors import SolidWorksError
 from . import (apiref, assembly, batch, bodies as bodies_mod, cavity, chain, context, derive, dialogs, equations,
                export_check,
                fastpath,
                features,
-               flow, geom, guard, health, image, instance, jobs, journal, library, offset_loop, param, query,
+               flow, geom, guard, health, image, instance, jobs, journal, library, offset_loop, param,
+               plan as plan_mod, query,
                render, scope,
-               script_tool, section, sketch_datum, sketch_move as sketch_move_mod, solidcam, speed, sweep, tools,
+               script_tool, section, sketch_datum, sketch_move as sketch_move_mod, snapshot, solidcam, speed, sweep,
+               toolbox as toolbox_mod, tools,
                tree)
 
 __all__ = ["register"]
 
-RBR_VERSION = "1.14.1"
+RBR_VERSION = "1.15.0"
 
 INSTRUCTIONS = """
 
 RBR extension (solidworks-mcp-rbr)
 - Batch work goes in ONE run_script call (sw, model, ext, fm, asm/part, comp(), feature(), select(), segments(), W(), args, MM, DEG; set `result`). Prefer it over many granular calls on big parts. In a script every SolidWorks object behaves as the API help says, whatever it came from (swApp.ActiveDoc, GetParents / GetFaces / GetComponents items, GetSpecificFeature2): methods are called with parentheses (doc.GetTitle(), feat.GetTypeName2()), out-parameters come back as a tuple (ok, errors, warnings = doc.Save3(1, 0, 0); doc, e, w = sw.OpenDoc6(path, 1, 1, "", 0, 0)), Select4 / SelectByID2 take plain arguments and None for no object, and a member of another interface of the same object is found by its name (model.GetBodies2 on a part). No W() / wrap() needed. Shortcuts: select(obj or list), suppress(names, on=True), save(), open_doc(path).
+- Several tool calls that follow from one another go in ONE sw_batch call: steps [{id, tool, args}], '$id.path' in args takes a value from an earlier step's result, `return` {id: projection} names what comes back (nothing else does), on_error='rollback' puts the documents back as they were, dry_run=True checks the plan without touching the model. sw_context gives a document's type, configurations, features, dimensions, equations, bodies, mass and external references in one read (include=[...], max_items). In a run_script, tools.<name>(...) calls any server tool (tools.add_hole(diameter_mm=5, x_mm=10, y_mm=10)) - loops and conditions in the script, only `result` and print come back.
 - Proven scripts: list_scripts / get_script / save_script / run_saved_script(name, args).
 - Every call is journalled with its arguments and full script code: get_journal. tool_source(name) shows the code any tool runs.
 - Telemetry: get_journal(since='HH:MM', entries=False) gives per-tool stats from the journal file without touching SolidWorks; never read the journal through run_script. server_health shows what the server is doing right now, also while a call runs.
@@ -290,6 +295,17 @@ def register(server) -> None:
 
     upstream_call = call
     detached = set()   # calls answered with DIALOG_BLOCKING that still wait on the COM thread
+    # A tool called ON the COM thread (a step of sw_batch, tools.<name> in a script) runs at
+    # once instead of queueing behind the call it is part of.
+    toolbox_mod.make_reentrant(worker)
+    box = toolbox_mod.Toolbox(mcp, worker)
+    script_tool.SDK = toolbox_mod.ScriptTools(box)
+
+    def _busy():
+        """guard.busy_error() - except on the COM thread, where the caller IS the busy call."""
+        if worker is not None and threading.current_thread() is worker._thread:
+            return None
+        return guard.busy_error()
 
     def _dialog_pids():
         """The instance this server drives, not another one's dialogs - while that process
@@ -359,7 +375,7 @@ def register(server) -> None:
         original_call = worker.call
 
         async def call_fail_fast(fn):
-            busy = guard.busy_error()  # no queueing behind a call that has run for long
+            busy = _busy()  # no queueing behind a call that has run for long
             if busy:
                 found = await _blocking_dialogs()
                 if found:  # ... because a dialog is open: say that, it is the way out
@@ -376,7 +392,7 @@ def register(server) -> None:
         if worker is None:
             return {"ok": False, "error": "SolidWorks tools only work on Windows with SolidWorks."}
         limit = max(5.0, min(float(timeout_s), 1800.0))
-        busy = None if fn is guard.release_ui else guard.busy_error()
+        busy = None if fn is guard.release_ui else _busy()
         if busy:
             found = await _blocking_dialogs()
             if found:
@@ -511,7 +527,7 @@ def register(server) -> None:
         """Submit as a job, answer within the client's window, detach when it runs longer."""
         if worker is None:
             return {"ok": False, "error": "SolidWorks tools only work on Windows with SolidWorks."}
-        busy = guard.busy_error()
+        busy = _busy()
         if busy:
             return {"ok": False, "error": busy}
         try:
@@ -1938,11 +1954,127 @@ def register(server) -> None:
         """
         return await call(tools.assembly_bom, session, csv_path, top_level_only, properties)
 
+    # --- plans (sw_batch) and the snapshot (sw_context) ---------------------------------
+
+    @mcp.tool()
+    async def sw_context(include: list | str | None = None, max_items: int = 50) -> dict:
+        """The current document in ONE read: type and path, configurations (and the active one),
+        feature tree (name, type, suppressed, error), named dimensions with values, global
+        variables and equations, bodies (name, volume, box), mass / centre of mass / material,
+        external references (an assembly: its components). Use it instead of list_features +
+        list_dimensions + list_equations + list_bodies + get_mass_properties.
+        include: the sections wanted (document, configurations, features, dimensions, equations,
+        bodies, mass, components, external_refs; default all the document has). max_items: per
+        section (default 50); `truncated` gives the full count of each section cut. Reads only.
+        Example: sw_context(include=["features", "dimensions"], max_items=100)"""
+        return await call(snapshot.sw_context, session, include, max_items)
+
+    async def _sw_batch(steps: list, doc: str | None = None, on_error: str = "stop", defer_rebuild: bool = True,
+                        returns: dict | None = None, dry_run: bool = False, wait_s: float | None = None) -> dict:
+        if worker is None:
+            return {"ok": False, "error": "SolidWorks tools only work on Windows with SolidWorks."}
+        if threading.current_thread() is worker._thread:
+            return {"ok": False, "error": "sw_batch cannot run inside a plan or a script."}
+        try:
+            compiled = plan_mod.compile_plan({"steps": steps, "doc": doc, "on_error": on_error,
+                                              "defer_rebuild": defer_rebuild, "return": returns},
+                                             box.spec, toolbox_mod.BLOCKED)
+        except plan_mod.PlanError as exc:
+            return {"ok": False, "started": False, "error": str(exc), "problems": exc.problems}
+        if dry_run:
+            def sw_batch_check(s):
+                return plan_mod.sw_batch_check(s, compiled, box.spec)
+            return await call(sw_batch_check, session)
+        busy = _busy()
+        if busy:
+            return {"ok": False, "started": False, "error": busy}
+        state = plan_mod.State()
+        tag = uuid.uuid4().hex[:8]
+
+        def sw_batch(s, _plan):   # the journal's and the guard's name for the call; _plan: for the journal
+            return plan_mod.execute(s, box, compiled, state, pids=_dialog_pids, watch_s=DIALOG_WATCH_S, tag=tag)
+
+        try:
+            job = jobs.submit(worker, session, None, None, None, "sw_batch", call=sw_batch,
+                              call_args=(compiled.describe(),),
+                              finish=lambda result: plan_mod.after(session, state, result))
+        except SolidWorksError as exc:
+            return {"ok": False, "started": False, "error": str(exc)}
+        job_id = job["job_id"]
+        later = f"get_job('{job_id}', wait_s=45) returns the plan's reply when it has ended."
+        window = 0.0 if compiled.heavy else plan_mod.SYNC_S
+        if wait_s is not None:
+            try:
+                window = max(0.0, min(float(wait_s), jobs.SYNC_WAIT_S))
+            except (TypeError, ValueError):
+                pass
+        if window <= 0:
+            return {"ok": True, "job_id": job_id, "state": job["state"], "steps": len(compiled.steps),
+                    "heavy_steps": compiled.heavy, "hint": "The plan runs as a job: " + later}
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + window
+        while True:
+            record = await jobs.wait(job_id, max(0.05, min(1.0, deadline - loop.time())))
+            if jobs.finished(record):
+                return jobs.answer(record)
+            if state.blocked is not None:   # a dialog only a person (or dialog_respond) can answer
+                reply = dict(state.blocked)
+                _journal_dialogs("dialog_blocking", {"waiting": "sw_batch", "step": state.current}, [], reply)
+                return {**reply, "job_id": job_id, "step": state.current,
+                        "hint": str(reply.get("hint", "")) + " The plan goes on when it is answered: " + later}
+            if loop.time() >= deadline:
+                return {"ok": True, "job_id": job_id, "state": record.get("state"), "progress": state.progress(),
+                        "hint": f"The plan runs on after {window:g} s, as a job: " + later
+                                + " Do not send it again."}
+
+    def _register_sw_batch() -> None:
+        """`return` is a Python keyword: the tool takes it under that name through an alias,
+        and the function behind it receives it as `returns`."""
+        import inspect
+        from typing import Annotated
+        from pydantic import Field
+
+        own = inspect.signature(_sw_batch)
+        params = [p.replace(annotation=Annotated[dict | None, Field(alias="return")]) if p.name == "returns" else p
+                  for p in own.parameters.values()]
+
+        async def sw_batch(*args, **kwargs):
+            if "return" in kwargs:
+                kwargs["returns"] = kwargs.pop("return")
+            return await _sw_batch(*args, **kwargs)
+
+        sw_batch.__signature__ = own.replace(parameters=params)
+        sw_batch.__doc__ = SW_BATCH_DOC
+        mcp.add_tool(sw_batch, name="sw_batch", description=SW_BATCH_DOC)
+
+    _register_sw_batch()
+
     # The upstream run_script is not upstream; keep tool_source able to find ours.
     server._rbr_run_script = run_script
 
     _extend_builders(mcp)
 
+
+SW_BATCH_DOC = """Run many tool calls as ONE call: the steps run in order, a later step can use an
+earlier step's result, and only what `return` names comes back.
+steps: [{id, tool, args, when}], at most 100; any tool but sw_batch. In args '$id.path' is that
+step's result (JMESPath, e.g. $box.dimensions.width); a reference to a later or unknown step
+is refused before anything runs. when: a JMESPath condition over the results; false skips
+the step. doc: a file to open, or 'active'.
+on_error: 'stop' (default) | 'continue' | 'rollback' - the documents go back to their state
+before the plan; `rollback.verified` says whether they match it.
+defer_rebuild (default true): the view and the feature tree stay off for the whole plan and
+consecutive parameter steps share one rebuild; both are on again at the end, whatever happened.
+dry_run=True only checks tools, arguments, references and the features / dimensions named.
+return: {step id: JMESPath of that step's result}; without it, each step's status only.
+Reply: {ok, result, errors, timings_ms, rebuild_errors, truncated}, at most 30 KB. A modal
+dialog is cancelled and fails its step with the dialog's text. A plan past 15 s, or with
+flow_solve / export steps, answers {job_id}: read it with get_job.
+Example: sw_batch(steps=[
+  {"id": "box", "tool": "add_box", "args": {"width_mm": 60, "height_mm": 40, "depth_mm": 10}},
+  {"id": "dims", "tool": "set_dimensions", "args": {"values": {"$box.dimensions.width": 70}}},
+  {"id": "m", "tool": "get_mass_properties"}],
+  return={"m": "mass_properties.volume_mm3"})"""
 
 # How often a waiting call looks for a modal SolidWorks dialog (s); 0 switches the watch off.
 DIALOG_WATCH_S = float(os.environ.get("SWMCP_DIALOG_WATCH_S", "1.5"))

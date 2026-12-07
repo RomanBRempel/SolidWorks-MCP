@@ -31,6 +31,8 @@ SW_DOC_PART = 1
 SW_DOC_ASSEMBLY = 2
 SW_DOC_DRAWING = 3
 MAX_OUT = 20000
+# `tools` of a script: every server tool as a function (toolbox.ScriptTools); set by register().
+SDK = None
 
 
 def _jsonable(value):
@@ -606,6 +608,8 @@ def namespace(session, out: list, args: dict | None = None) -> dict:
         ns["np"] = np
     except ImportError:
         pass
+    if SDK is not None:
+        ns["tools"] = SDK   # code mode: tools.add_hole(diameter_mm=5, ...) runs the tool of that name
     return ns
 
 
