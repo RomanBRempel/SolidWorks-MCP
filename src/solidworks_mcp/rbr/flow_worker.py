@@ -410,8 +410,11 @@ class Flow:
             self.set_bool(f, P_ADJUST_CHANNELS, request["channels"], "the channel refinement switch")
         box = request["box"]
         topo = self.wrap(f.GetInterface("ITopologyBasedFeature"), "ITopologyBasedFeature")
-        if not topo.SetCuboid(FTR_TOPOLOGY, *(float(box[k]) for k in ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax"))):
-            raise Refused("Flow refused the box of the local mesh (SetCuboid answered False).")
+        # the help calls the answer a VARIANT_BOOL; the type library and Flow 2025 SP3 answer an
+        # error code, 0 = done (verified 2026-12-07)
+        code = topo.SetCuboid(FTR_TOPOLOGY, *(float(box[k]) for k in ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")))
+        if code != NO_ERROR:
+            raise Refused(f"Flow refused the box of the local mesh (error {code}).")
         if request.get("name"):
             f.SetName(request["name"])
         offset = log_offset()

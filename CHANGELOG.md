@@ -5,6 +5,25 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (rbr 1.16.0) - Flow: a local mesh on a box; domain face conditions and local meshes in cases
+Verified with unit tests and live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-07, a scratch box part).
+
+- `flow_add_local_mesh(box_m, level, name, fluid_level, solid_level, partial_level, channels)`: a
+  local mesh on a box of model coordinates (NIK: a local-mesh item, its levels of refining cells,
+  `ITopologyBasedFeature.SetCuboid`). Flow 2025 answers SetCuboid with an error code (0 = done),
+  not the VARIANT_BOOL the help names. The solver's settings file is read back: the box (its
+  ExcelParameter types 1260..1265) and the levels are held against what was asked (`verified`,
+  `differences`). A new local mesh refines fluid and partial cells; its solid-cell switch is off
+  and no NIK parameter turns it on, so a solid level is reported, not taken.
+- Cases and fingerprints: the domain's face conditions (`ComputationalDomainSidesBCTypes`, e.g.
+  symmetry) and the local meshes join the mesh fingerprint when a project has them; a case lists
+  them (`domain_bc`, `local_meshes`). Runs without either keep their fingerprints (checked on 81
+  settings files of earlier runs). `flow_mesh_get` shows both.
+- `flow_create_from_case`: a project made from a template gets the case's local meshes it did
+  not bring (`local_meshes_added`); a clone carries them as it carries everything.
+- `create_project` no longer removes a template's local meshes when it clears items bound to
+  another model's faces.
+
 ### Added (rbr 1.15.0) - plans: many tool calls in one (sw_batch), the document in one read (sw_context), tools in scripts
 Verified with unit tests (pure, on fake tools) and live on SolidWorks 2025 SP3 (2026-12-07, 62
 documents open) through the whole server in a separate process (`tests/test_rbr_batch_live.py`,

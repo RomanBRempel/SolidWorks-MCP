@@ -29,7 +29,7 @@ from . import (apiref, assembly, batch, bodies as bodies_mod, cavity, chain, con
 
 __all__ = ["register"]
 
-RBR_VERSION = "1.15.0"
+RBR_VERSION = "1.16.0"
 
 INSTRUCTIONS = """
 
@@ -1562,10 +1562,13 @@ def register(server) -> None:
         """Add a local mesh to the active Flow project: a box of model coordinates in metres,
         box_m {'x': [min, max], 'y': [...], 'z': [...]} or [xmin, xmax, ymin, ymax, zmin, zmax]
         (all six sides), and its refinement - Flow's levels of refining cells inside the box,
-        0..9: level sets fluid, solid and partial cells at once, fluid_level / solid_level /
-        partial_level override one. channels: switch the local channel refinement on / off
+        0..9: level sets fluid and partial cells (those a new local mesh refines), fluid_level /
+        partial_level override one; solid_level only when asked - a new local mesh has its
+        solid-cell switch off and no API turns it on, so it is reported, not taken.
+        channels: switch the local channel refinement on / off
         (None leaves Flow's default). Then Flow writes the solver's settings file and the reply
-        shows the local mesh as the solver has it (solver_local_meshes) and the fingerprints:
+        shows the local mesh as the solver has it (solver: name, box_m, levels, channels),
+        verified (box and levels as asked; else differences + warning) and the fingerprints:
         a local mesh is part of the mesh fingerprint, of a case made from the project
         (flow_case_from_project) and of every project flow_create_from_case makes from it."""
         return await _timed(flow.flow_add_local_mesh, session, box_m, level, name, fluid_level, solid_level,
@@ -1728,7 +1731,9 @@ def register(server) -> None:
         cells [nx, ny, nz], planes {x|y|z: {points_m, cells, ratios, manual}} (the control
         planes), refinement {CaptureLevel, CellPerGap, EnableThinChannelRefinement,
         MaxThinChannelRefinementLevel, CurvatureRefinementCriteria,
-        ToleranceCriteriaRefinementLevel, ...}; fingerprint {settings, mesh}: equal
+        ToleranceCriteriaRefinementLevel, ...}; domain_bc {xmin .. zmax: default | symmetry | type n}
+        (the condition on each face of the computational domain); solver_local_meshes [{name,
+        box_m, levels, channels}]; fingerprint {settings, mesh}: equal
         fingerprints = the same setup. local_meshes: the project's local mesh items.
         prepare=False reads the file as the last solve left it. In the automatic mode the
         base mesh follows the free stream: another angle of attack has other planes."""

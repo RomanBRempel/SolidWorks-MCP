@@ -188,10 +188,12 @@ def local_box(box_m) -> dict:
 
 def local_levels(level=None, fluid=None, solid=None, partial=None) -> dict:
     """{fluid, solid, partial}: Flow's levels of refining cells in the box (0 = none, up to 9);
-    `level` sets the three at once, a named one overrides it."""
+    `level` sets fluid and partial cells (those a new local mesh refines), a named one
+    overrides it. Solid cells only when asked: a new local mesh has their switch off and no
+    API turns it on."""
     out = {}
     for kind, value in zip(LOCAL_LEVEL_KINDS, (fluid, solid, partial)):
-        chosen = value if value is not None else level
+        chosen = value if value is not None or kind == "solid" else level
         if chosen is None:
             continue
         if isinstance(chosen, bool) or not isinstance(chosen, (int, float)) or chosen != int(chosen) \
@@ -481,9 +483,36 @@ def flow_add_local_mesh(session, box_m, level: int | None = None, name: str | No
         reply["solver_check"] = f"not read: {exc}"
         return reply
     if flat is not None:
-        reply["solver_local_meshes"] = flow_case.local_meshes_of(flat)
+        found = local_mesh_mismatch(flow_case.local_meshes_of(flat), reply.get("name"), box, levels)
+        reply["solver"] = found["solver"]
+        if found["differences"]:
+            reply["differences"] = found["differences"]
+            reply["warning"] = ("The solver does not get all that was asked: " + "; ".join(
+                f"{d['key']}: {d['have']} (asked {d['want']})" for d in found["differences"]) +
+                ". Solid-cell refinement needs its switch, which no API turns on (Flow: the local mesh > "
+                "Refining cells > solid).")
+        reply["verified"] = not found["differences"]
         reply["fingerprint"] = {"settings": flow_case.fingerprint(flat), "mesh": flow_case.fingerprint(flat, "mesh")}
     return reply
+
+
+def local_mesh_mismatch(meshes: list, name: str | None, box: dict, levels: dict) -> dict:
+    """The local mesh `name` as the solver has it, against the box and levels asked for:
+    {solver, differences: [{key, have, want}]}."""
+    item = next((m for m in meshes if m.get("name") == name), None)
+    if item is None:
+        return {"solver": None, "differences": [{"key": "local mesh", "have": "absent", "want": name}]}
+    found = []
+    have_box = item.get("box_m") or {}
+    for key, want in box.items():
+        have = have_box.get(key)
+        if have is None or abs(float(have) - float(want)) > 1e-9:
+            found.append({"key": f"box_m.{key}", "have": have, "want": want})
+    for kind, want in levels.items():
+        have = (item.get("levels") or {}).get(kind)
+        if have != want:
+            found.append({"key": f"levels.{kind}", "have": have, "want": want})
+    return {"solver": item, "differences": found}
 
 
 def flow_add_goal(session, kind: str, faces, value: str = "average", name: str | None = None) -> dict:
@@ -1001,6 +1030,8 @@ def flow_mesh_get(session, prepare: bool = True, force: bool = False) -> dict:
     if path:
         flat = flow_case.read_config(path)
         reply["solver"] = flow_case.mesh_of(flat)
+        reply["domain_bc"] = flow_case.domain_bc_of(flat)
+        reply["solver_local_meshes"] = flow_case.local_meshes_of(flat)
         reply["fingerprint"] = {"settings": flow_case.fingerprint(flat), "mesh": flow_case.fingerprint(flat, "mesh")}
     return reply
 
@@ -1256,6 +1287,9 @@ def flow_create_from_case(session, case, name: str, alpha_deg: float | None = No
         spec = {k: mesh[k] for k in ("min_gap_m", "domain_m") if mesh.get(k) is not None}
         if spec:
             flow_mesh_set(session, spec)
+        added = add_case_local_meshes(session, loaded, reply.get("features") or [])
+        if added:
+            made_by["local_meshes_added"] = added
     try:
         if velocity is not None:
             _apply(session, velocity_mps=velocity)
@@ -1286,6 +1320,24 @@ def flow_create_from_case(session, case, name: str, alpha_deg: float | None = No
                        "reference's under 'goals'.")
         out["case_goals"] = loaded.get("goals")
     return out
+
+
+def missing_local_meshes(case: dict, features: list) -> list:
+    """The case's local meshes on a box that a new project lacks (by name): what to add."""
+    have = {str(f.get("name")).lower() for f in features if f.get("type") == "local_mesh"}
+    return [m for m in case.get("local_meshes") or ()
+            if m.get("box_m") and str(m.get("name")).lower() not in have]
+
+
+def add_case_local_meshes(session, case: dict, features: list) -> list:
+    """Give a project made from a template the case's local meshes it did not bring."""
+    added = []
+    for item in missing_local_meshes(case, features):
+        levels = {k: v for k, v in (item.get("levels") or {}).items() if v is not None}
+        reply = _call(session, _request(session, "add_local_mesh", box=item["box_m"], levels=levels,
+                                        name=item.get("name"), channels=item.get("channels")), WORKER_TIMEOUT_S)
+        added.append(reply.get("name"))
+    return added
 
 
 def _discard(session, name: str) -> None:

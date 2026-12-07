@@ -31,9 +31,9 @@ def test_a_box_needs_all_six_sides_in_order():
         flow.local_box(None)
 
 
-def test_one_level_sets_all_three_and_a_named_one_overrides():
-    assert flow.local_levels(3) == {"fluid": 3, "solid": 3, "partial": 3}
-    assert flow.local_levels(3, partial=5) == {"fluid": 3, "solid": 3, "partial": 5}
+def test_one_level_sets_fluid_and_partial_and_a_named_one_overrides():
+    assert flow.local_levels(3) == {"fluid": 3, "partial": 3}
+    assert flow.local_levels(3, partial=5, solid=1) == {"fluid": 3, "solid": 1, "partial": 5}
     assert flow.local_levels(fluid=2) == {"fluid": 2}
 
 
@@ -76,11 +76,63 @@ def test_a_symmetry_face_enters_the_mesh_fingerprint_and_the_case():
     assert fc.check_case(plain, case, "mesh")
 
 
-def test_local_mesh_entries_enter_the_mesh_fingerprint_and_the_case():
+def test_local_mesh_entries_enter_the_mesh_fingerprint():
     plain = flat_of(config(extra=EMPTY_LISTS))
     local = flat_of(config(extra='<LocalSAR_LocalMeshSettLevels size="1"> 3 </LocalSAR_LocalMeshSettLevels>'))
-    assert fc.local_meshes_of(plain) == {}
-    assert fc.local_meshes_of(local) == {"LocalSAR_LocalMeshSettLevels": "3",
-                                         "LocalSAR_LocalMeshSettLevels@size": "1"}
+    assert fc.local_mesh_entries(plain) == {}
     assert fc.fingerprint(local, "mesh") != fc.fingerprint(plain, "mesh")
-    assert "local_meshes" in fc.make_case(local, "C")
+
+
+# --- a local mesh as the solver has it (shaped like Flow 2025's settings file) -----------------------
+
+LOCAL_MESH = """<Features_Local_Mesh index="0">
+<Local_Mesh index="0">
+<Name value="LM_box"/>
+<FluidCellsRefinementLevel value="3"/>
+<PartialCellsRefinementLevel value="4"/>
+<SolidCellsRefinementLevel value="0"/>
+<RefineAllFluidCells value="1"/>
+<RefineAllPartialCells value="1"/>
+<RefineAllSolidCells value="0"/>
+<EnableThinChannelRefinement value="1"/>
+<ExcelParameterCollection index="0">
+""" + "".join(f"""<ExcelParameter index="{i}">
+<ExcelParameterType value="{t}"/>
+<ExcelParameterValue value="{v}"/>
+</ExcelParameter>
+""" for i, (t, v) in enumerate([(999, 0), (1260, -0.05), (1261, 0.25), (1262, -0.02), (1263, 0.08),
+                                (1264, -0.02), (1265, 0.12)])) + """</ExcelParameterCollection>
+</Local_Mesh>
+</Features_Local_Mesh>"""
+
+BOX = {"xmin": -0.05, "xmax": 0.25, "ymin": -0.02, "ymax": 0.08, "zmin": -0.02, "zmax": 0.12}
+
+
+def test_the_solver_s_local_mesh_reads_as_box_and_levels():
+    meshes = fc.local_meshes_of(flat_of(config(extra=LOCAL_MESH)))
+    assert meshes == [{"name": "LM_box", "levels": {"fluid": 3, "solid": None, "partial": 4}, "channels": True,
+                       "box_m": BOX}]
+
+
+def test_a_local_mesh_moves_the_mesh_fingerprint_and_its_box_does_too():
+    plain = flat_of(config())
+    local = flat_of(config(extra=LOCAL_MESH))
+    other = flat_of(config(extra=LOCAL_MESH.replace('value="0.25"', 'value="0.3"')))
+    prints = {fc.fingerprint(f, "mesh") for f in (plain, local, other)}
+    assert len(prints) == 3
+    assert fc.make_case(local, "C")["local_meshes"][0]["box_m"] == BOX
+
+
+def test_what_the_solver_did_not_take_is_named():
+    meshes = fc.local_meshes_of(flat_of(config(extra=LOCAL_MESH)))
+    ok = flow.local_mesh_mismatch(meshes, "LM_box", BOX, {"fluid": 3, "partial": 4})
+    assert ok["differences"] == []
+    bad = flow.local_mesh_mismatch(meshes, "LM_box", BOX, {"fluid": 3, "solid": 2})
+    assert bad["differences"] == [{"key": "levels.solid", "have": None, "want": 2}]
+    assert flow.local_mesh_mismatch(meshes, "other", BOX, {})["differences"][0]["have"] == "absent"
+
+
+def test_a_project_from_a_template_gets_the_case_s_local_meshes_it_lacks():
+    case = {"local_meshes": [{"name": "LM_box", "box_m": BOX, "levels": {"fluid": 3}}]}
+    assert flow.missing_local_meshes(case, []) == case["local_meshes"]
+    assert flow.missing_local_meshes(case, [{"name": "lm_box", "type": "local_mesh"}]) == []

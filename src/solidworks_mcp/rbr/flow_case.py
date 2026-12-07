@@ -244,9 +244,40 @@ def local_mesh_entries(flat: dict) -> dict:
     return out
 
 
-def local_meshes_of(flat: dict) -> dict:
-    """The local meshes as the solver has them: their settings entries, paths from settings/."""
-    return {k[len(ROOT):]: v for k, v in sorted(local_mesh_entries(flat).items())}
+LOCAL_MESH_ITEM = ROOT + "Features_Local_Mesh[0]/Local_Mesh[{}]/"
+# the solver's own numbers of a local mesh's box sides (its ExcelParameterType), metres
+LOCAL_BOX_TYPES = {1260: "xmin", 1261: "xmax", 1262: "ymin", 1263: "ymax", 1264: "zmin", 1265: "zmax"}
+_LOCAL_PARAM = re.compile(r"^(.*ExcelParameter\[\d+\]/)ExcelParameterType$")
+
+
+def local_meshes_of(flat: dict) -> list:
+    """The local meshes as the solver has them: [{name, box_m (when it is a box), levels
+    {fluid, solid, partial} - None where Flow's switch for that kind is off, channels}]."""
+    out = []
+    i = 0
+    while True:
+        base = LOCAL_MESH_ITEM.format(i)
+        if base + "FluidCellsRefinementLevel" not in flat:
+            return out
+
+        def level(kind):
+            on = flat.get(f"{base}RefineAll{kind}Cells") == "1"
+            return _number(flat.get(f"{base}{kind}CellsRefinementLevel")) if on else None
+
+        item = {"name": flat.get(base + "Name"),
+                "levels": {"fluid": level("Fluid"), "solid": level("Solid"), "partial": level("Partial")},
+                "channels": flat.get(base + "EnableThinChannelRefinement") == "1"}
+        box = {}
+        for key, value in flat.items():
+            m = _LOCAL_PARAM.match(key)
+            if m and key.startswith(base):
+                side = LOCAL_BOX_TYPES.get(_number(value))
+                if side:
+                    box[side] = _number(flat.get(m.group(1) + "ExcelParameterValue"))
+        if len(box) == 6:
+            item["box_m"] = {k: box[k] for k in ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")}
+        out.append(item)
+        i += 1
 
 
 def extras_of(flat: dict) -> dict:
