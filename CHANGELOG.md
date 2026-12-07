@@ -5,6 +5,58 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (rbr 1.15.0) - plans: many tool calls in one (sw_batch), the document in one read (sw_context), tools in scripts
+Verified with unit tests (pure, on fake tools) and live on SolidWorks 2025 SP3 (2026-12-07, 62
+documents open) through the whole server in a separate process (`tests/test_rbr_batch_live.py`,
+`scripts/batch_live_check.py`, `scripts/batch_benchmark.py`). No existing tool changed its signature.
+
+- `sw_batch(steps, doc, on_error, defer_rebuild, return, dry_run, wait_s)` (`rbr/plan.py`,
+  `rbr/jpath.py`, `rbr/toolbox.py`): up to 100 steps `{id, tool, args, when}` run in order as
+  ONE guarded call on the COM thread. A step is the registered tool itself - the same
+  validation, guard, journal line and change report as a separate call. `$id.path` in args
+  takes a value from an earlier step's result (a JMESPath subset; `${id.path}` inside a text,
+  `$$` for a dollar); a reference to a later or unknown step, an unknown tool or argument, a
+  nested sw_batch are refused before anything runs. `when` skips a step. `return` names what
+  comes back per step; the reply is `{ok, result, errors, timings_ms, rebuild_errors,
+  truncated}` within 30 KB, without `return` each step's status only.
+- `defer_rebuild` (default on): the view and the feature tree stay off for the whole plan and
+  come back in `finally` (reply `ui.restored`). Consecutive parameter steps (set_dimension[s],
+  set_global[s], link_dimension[s]) run as one set_dimensions / set_globals / link_dimensions
+  call - one rebuild, the full all-or-nothing check; refused, they run one by one. A tool's own
+  rebuild is not held back: its checks read the geometry the rebuild makes (tried and measured:
+  set_dimensions found the old value and undid the change).
+- `on_error='rollback'`: a file, not the undo stack. A saved, unchanged document is reloaded
+  from its file; one with unsaved changes gets a copy saved aside, then the plan's features,
+  equations, dimension values, names and suppression states are undone and the result is
+  compared with the fingerprint taken before (features, equations, mass properties). Documents
+  the plan created or opened are closed. `rollback.verified` says whether it matched; when not,
+  `differences` and the kept `copy` are named. Files a step wrote (exports, saves) are listed
+  in `not_undone`.
+- Dialogs: the plan watches for a modal SolidWorks dialog itself. One that can be cancelled
+  (Cancel / Close, or a lone OK) is dismissed and fails its step with the dialog's text; a real
+  question (Yes / No) answers DIALOG_BLOCKING with the job id - dialog_respond, then get_job.
+- `dry_run=True`: tools, argument schemas, references, the document, the features and
+  dimensions named are checked; the model is not touched.
+- A plan runs as a job: past 15 s (`SWMCP_BATCH_SYNC_S`) the reply is `{job_id, progress}`; one
+  holding flow_solve / run_fem / export / make_drawing / rebuild_chain steps answers `{job_id}`
+  at once (`wait_s=N` waits in the call instead, up to 50 s).
+- `sw_context(include, max_items)` (`rbr/snapshot.py`): type and path, configurations, feature
+  tree (name, type, suppressed, error), named dimensions, globals and equations, bodies (name,
+  volume, box), mass / centre of mass / material, components, external references - one read
+  without activating or freezing the document; `truncated` gives the full counts.
+- Scripts: `tools.<name>(**args)` in run_script calls a server tool as a function (loops and
+  conditions around them; a failing tool raises, `tools.call(name, check=False, ...)` returns
+  the refusal); only the script's `result` and prints come back.
+- Measured, the ten-step acceptance plan (new part, sketch, boss, hole, pattern, fillet,
+  set_dimensions, rebuild, mass properties, STEP), three runs: one by one 10.1-11.2 s, as a
+  plan 8.0-8.5 s to the reply (ratio 0.71-0.79); the same part both ways (features, volume
+  27376.615 mm3, area, one solid in the STEP). The target of a half is NOT met there: 6.5 s of
+  the plan is SolidWorks' own work inside the steps (NewDocument 1.2 s, InsertSketch 0.55 s
+  each, ...), and the whole scenario holds 0.25 s of rebuilds. Eight set_dimension steps: 3.55 s
+  and 8 rebuilds one by one, 0.72 s and 1 rebuild as a plan (ratio 0.20).
+- Guard: a call made inside a guarded call (a step, a tool called by a script) skips the
+  cross-process lock, the stale-flag sweep and the load note, and claims a document once.
+
 ### Fixed (rbr 1.14.1) - O-60: rebuild_chain did not update derived parts
 - A part file stores the full path of the part it is derived from. Made on another PC, or
   synced to another drive letter or folder, that path leads nowhere; SolidWorks then finds

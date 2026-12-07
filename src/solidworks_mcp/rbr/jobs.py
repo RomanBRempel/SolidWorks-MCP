@@ -82,11 +82,14 @@ def cleanup() -> None:
 
 def submit(worker, session, code: str | None, args: dict | None = None,
            name: str | None = None, tool: str = "run_script_async", call=None,
-           rollback_on_error: bool = True) -> dict:
+           rollback_on_error: bool = True, call_args: tuple = (), finish=None) -> dict:
     """Queue `code` on the COM worker as a job; returns the job record at once.
 
     `call` (a function of the session, e.g. a Flow solve) runs instead of a
-    script, under the same guard, journal and job record."""
+    script, under the same guard, journal and job record; `call_args` follow the
+    session (the journal keeps them). `finish(result)` runs on the COM thread
+    after the guarded call has ended, whatever its outcome (result None when it
+    raised), and may return the result to record instead."""
     if worker is None:
         raise SolidWorksError("SolidWorks tools only work on Windows with SolidWorks.")
     cleanup()
@@ -104,7 +107,15 @@ def submit(worker, session, code: str | None, args: dict | None = None,
         end = {}   # the final fields: written to the file BEFORE memory shows them, so whoever
         try:       # sees the job done (get reads memory first) finds its file complete too
             if call is not None:
-                result = session.run_guarded(call, session)
+                result = None
+                try:
+                    result = session.run_guarded(call, session, *call_args)
+                finally:
+                    if finish is not None:
+                        try:
+                            result = finish(result) or result
+                        except Exception:  # noqa: BLE001 - the call's own outcome is what counts
+                            pass
             else:
                 result = session.run_guarded(script_tool.run_script, session, code, args or {},
                                              bool(rollback_on_error))
