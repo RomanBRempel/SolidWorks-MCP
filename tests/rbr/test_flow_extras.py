@@ -197,3 +197,17 @@ def test_the_mesher_report_gives_the_solve_s_cell_counts():
     # the solve of this mesh reported Total cells 2620257, Solid cells 598917
     assert flow.mesher_cells(MESHER_REPORT) == {"cells_fluid": 2620257, "cells_solid": 598917, "cells": 2620257}
     assert flow.mesher_cells("") == {}
+
+
+def test_changing_a_local_mesh_needs_a_name_and_something_to_change():
+    with pytest.raises(SolidWorksError, match="name"):
+        flow.flow_local_mesh_set(None, "")
+    with pytest.raises(SolidWorksError, match="Nothing to change"):
+        flow.flow_local_mesh_set(None, "LM_box")
+    with pytest.raises(SolidWorksError, match="0..9"):
+        flow.flow_local_mesh_set(None, "LM_box", level=12)
+
+
+def test_the_worker_knows_how_to_change_and_delete_items():
+    from solidworks_mcp.rbr import flow_worker
+    assert {"local_mesh_set", "delete_item"} <= set(flow_worker.OPS)

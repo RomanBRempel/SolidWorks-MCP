@@ -5,6 +5,14 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (rbr 1.18.0) - Flow: change or delete a local mesh; the gap of a manual mesh in flow_info
+- `flow_local_mesh_set(name, box_m, level, fluid_level, solid_level, partial_level, channels)`:
+  changes an existing local mesh in place (NIK: the item's level parameters, `SetCuboid`) and holds
+  it against the solver's settings file, as `flow_add_local_mesh` does.
+- `flow_delete_item(name)`: deletes a local mesh, boundary condition or goal by name (`IFeature.Delete`).
+- `flow_info` reads the minimum gap from the classic API as well: NIK lists it only in the
+  automatic mode, so a manual mesh with a gap showed "automatic". It also gives `automatic_mesh`.
+
 ### Fixed (rbr 1.17.1) - Flow: the domain's face conditions read in the right order; symmetry named
 - `ComputationalDomainSidesBCTypes` lists the faces in pairs per axis (xmin, xmax, ymin, ymax,
   zmin, zmax), not in the order of `ComputationalDomainSize`: symmetry set in the GUI on X min and

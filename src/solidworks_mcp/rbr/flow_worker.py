@@ -491,6 +491,49 @@ class Flow:
             done.append([int(ptype), have])
         return {"project": self.active_name(), "written": done}
 
+    def item(self, proj, name: str, ftype: int | None = None):
+        """The project's item `name` (matched without case), of type `ftype` when given."""
+        e = proj.EnumFeatures()
+        f = e.Next() if e is not None else None
+        have = []
+        while f is not None:
+            f = self.wrap(f, "IFeature")
+            if ftype is None or f.Type == ftype:
+                if str(f.Name).lower() == str(name).lower():
+                    return f
+                have.append(f.Name)
+            f = e.Next()
+        kind = FEATURE_TYPES.get(ftype, "item").replace("_", " ") if ftype is not None else "item"
+        raise Refused(f"The project has no {kind} '{name}'" + (f" (it has: {', '.join(have)})." if have else "."))
+
+    def local_mesh_set(self, request: dict) -> dict:
+        """Change a local mesh in place: its levels, channel switch and/or box."""
+        proj = self.project()
+        f = self.item(proj, request["name"], LOCAL_MESH)
+        for kind, value in (request.get("levels") or {}).items():
+            self.set(f, LOCAL_MESH_LEVELS[kind], value, f"the {kind} refinement level", integer=True)
+        if request.get("channels") is not None:
+            self.set_bool(f, P_ADJUST_CHANNELS, request["channels"], "the channel refinement switch")
+        if request.get("box"):
+            box = request["box"]
+            topo = self.wrap(f.GetInterface("ITopologyBasedFeature"), "ITopologyBasedFeature")
+            code = topo.SetCuboid(FTR_TOPOLOGY, *(float(box[k]) for k in
+                                                  ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")))
+            if code != NO_ERROR:
+                raise Refused(f"Flow refused the box of the local mesh (error {code}).")
+        return {"name": f.Name, "levels": self.local_levels(f), "features": self.features(proj)}
+
+    def delete_item(self, request: dict) -> dict:
+        """Delete an item of the project (a boundary condition, goal, local mesh ...) by name."""
+        proj = self.project()
+        f = self.item(proj, request["name"])
+        name, kind = f.Name, FEATURE_TYPES.get(f.Type, f"type {f.Type}")
+        f.Delete()
+        left = self.features(proj)
+        if any(x["name"] == name for x in left):
+            raise Refused(f"Flow did not delete '{name}'.")
+        return {"deleted": name, "type": kind, "features": left}
+
     def local_levels(self, f) -> dict:
         return {kind: self.read(f, ptype, integer=True) for kind, ptype in LOCAL_MESH_LEVELS.items()}
 
@@ -784,7 +827,7 @@ class Flow:
             return None
 
 
-OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "mesh_write", "set_conditions", "set_domain", "settings",
+OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "local_mesh_set", "delete_item", "mesh_write", "set_conditions", "set_domain", "settings",
        "activate", "clone", "delete", "solve", "goals", "info", "prepare")
 
 CLAIM_FILE = "mcp_owner.json"

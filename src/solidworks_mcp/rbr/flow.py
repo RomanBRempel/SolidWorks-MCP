@@ -477,6 +477,30 @@ def flow_add_local_mesh(session, box_m, level: int | None = None, name: str | No
     levels = local_levels(level, fluid_level, solid_level, partial_level)
     reply = _call(session, _request(session, "add_local_mesh", box=box, levels=levels, name=name,
                                     channels=None if channels is None else bool(channels)), WORKER_TIMEOUT_S)
+    return _check_local_mesh(session, reply, box, levels)
+
+
+def flow_local_mesh_set(session, name: str, box_m=None, level: int | None = None,
+                        fluid_level: int | None = None, solid_level: int | None = None,
+                        partial_level: int | None = None, channels: bool | None = None) -> dict:
+    """Change a local mesh of the active project in place, checked against the solver's file."""
+    if not name:
+        raise SolidWorksError("name: the local mesh to change (flow_info lists them).")
+    box = local_box(box_m) if box_m is not None else None
+    asked = (level, fluid_level, solid_level, partial_level)
+    levels = local_levels(*asked) if any(v is not None for v in asked) else {}
+    if not levels and box is None and channels is None:
+        raise SolidWorksError("Nothing to change: give box_m, a level and/or channels.")
+    reply = _call(session, _request(session, "local_mesh_set", name=name, box=box, levels=levels,
+                                    channels=None if channels is None else bool(channels)), WORKER_TIMEOUT_S)
+    return _check_local_mesh(session, reply, box, levels)
+
+
+def flow_delete_item(session, name: str) -> dict:
+    """Delete a boundary condition, goal or local mesh of the active project by name."""
+    if not name:
+        raise SolidWorksError("name: the item to delete (flow_info lists them).")
+    reply = _call(session, _request(session, "delete_item", name=name), WORKER_TIMEOUT_S)
     try:
         config = _call(session, _request(session, "prepare")).get("config")
         flat = flow_case.read_config(config) if config else None
@@ -484,7 +508,24 @@ def flow_add_local_mesh(session, box_m, level: int | None = None, name: str | No
         reply["solver_check"] = f"not read: {exc}"
         return reply
     if flat is not None:
-        found = local_mesh_mismatch(flow_case.local_meshes_of(flat), reply.get("name"), box, levels)
+        reply["fingerprint"] = {"settings": flow_case.fingerprint(flat), "mesh": flow_case.fingerprint(flat, "mesh")}
+    return reply
+
+
+def _check_local_mesh(session, reply: dict, box: dict | None, levels: dict) -> dict:
+    """Read the solver's file back and hold the local mesh in `reply` against what was asked."""
+    try:
+        config = _call(session, _request(session, "prepare")).get("config")
+        flat = flow_case.read_config(config) if config else None
+    except (SolidWorksError, flow_case.CaseError) as exc:
+        reply["solver_check"] = f"not read: {exc}"
+        return reply
+    if flat is not None:
+        meshes = flow_case.local_meshes_of(flat)
+        if box is None:
+            item = next((m for m in meshes if m.get("name") == reply.get("name")), None)
+            box = dict((item or {}).get("box_m") or {})
+        found = local_mesh_mismatch(meshes, reply.get("name"), box, levels)
         reply["solver"] = found["solver"]
         if found["differences"]:
             reply["differences"] = found["differences"]
@@ -814,6 +855,16 @@ def flow_info(session) -> dict:
             reply["min_gap_mm"] = settings.get("min_gap_mm")
             reply["min_gap"] = "automatic (switched off in the project)" if settings.get("min_gap_mm") is None \
                 else "manual"
+            try:
+                # NIK lists the gap only in the automatic mode; the classic API tells it in both
+                project = _classic_project(session)
+                reply["automatic_mesh"] = bool(project.AutomaticMeshDefinition)
+                if project.CustomMinimalGapSize:
+                    reply["min_gap_mm"] = round(float(project.MinimalGapSize) * 1000.0, 9)
+                    reply["min_gap"] = "manual"
+                project = None
+            except SolidWorksError:
+                pass
             reply["domain_m"] = settings.get("domain_m")
         except SolidWorksError as exc:
             reply["settings_error"] = str(exc)
