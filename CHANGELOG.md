@@ -5,6 +5,24 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (rbr 1.17.0) - Flow: the global mesh's refinement and cell counts written; a mesh-only run
+Verified with unit tests and live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-08, a scratch box part).
+
+- `flow_mesh_set` now WRITES the global mesh's cell counts (`cells` [nx, ny, nz]) and refinement
+  settings (`refinement`: CaptureLevel, CellPerGap, MaxThinChannelRefinementLevel,
+  ToleranceCriteriaRefinementLevel, CurvatureRefinementCriteria, EnableThinChannelRefinement, the
+  refine-all switches and levels, the channel thickness limits) when the mesh is manual, through
+  Flow's EFD API (`IGlobalMeshSettings.GetParameter(efdParameterType).SetValue`, late bound from
+  the running object table, no type library registration needed). Each value is read back from
+  the API and from the solver's settings file. An automatic mesh derives these from the level
+  again whenever the level changes, so there they are held, not written (`not_written`).
+  The solver file's CurvatureRefinementCriteria is 2 (1 - cos angle) of the angle the API takes.
+- No API writes a control plane (its cell count and ratio): NIK, the classic API and the EFD API
+  were searched; the planes stay held and come with the project or template a project is made from.
+- `flow_solve(mesh_only=True)`: builds the mesh and stops (NIK `CreateMesh2`); the answer gives
+  `cells`, `cells_fluid`, `cells_solid` from the mesher's report (`<n>.cpt.stdout`; its active
+  volumes are what the solve's report calls Fluid and Solid cells). Nothing is recorded.
+
 ### Added (rbr 1.16.0) - Flow: a local mesh on a box; domain face conditions and local meshes in cases
 Verified with unit tests and live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-07, a scratch box part).
 

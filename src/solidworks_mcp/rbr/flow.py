@@ -19,6 +19,7 @@ kinds and its Solve refused silently, which is why this uses NIK.
 import contextlib
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -630,7 +631,8 @@ def resolve_case(case) -> tuple:
         raise SolidWorksError(str(exc)) from None
 
 
-def solve_begin(session, force: bool = False, case=None, cpus: int | None = None, record: bool = True) -> dict:
+def solve_begin(session, force: bool = False, case=None, cpus: int | None = None, record: bool = True,
+                mesh_only: bool = False) -> dict:
     """On the COM thread: save (Flow solves the project of the file on disk), switch Flow's
     questions off for the run, and return the worker request. solve_end undoes the switch.
 
@@ -642,8 +644,8 @@ def solve_begin(session, force: bool = False, case=None, cpus: int | None = None
     if cpus is not None and (int(cpus) != cpus or not 1 <= int(cpus) <= 256):
         raise SolidWorksError("cpus is the number of solver threads, a whole number from 1.")
     request = _request(session, "solve", force=bool(force), server=server_version(), cpus=cpus,
-                       case_path=case_path, record=bool(record))
-    request["geometry"] = geometry_of(session) if record else None
+                       case_path=case_path, record=bool(record) and not mesh_only, mesh_only=bool(mesh_only))
+    request["geometry"] = geometry_of(session) if request["record"] else None
     model.Save3(1, 0, 0)
     silent_on(session)
     return request
@@ -743,15 +745,52 @@ def record_run(directory: str | None, request: dict) -> dict:
 RESULT_FILE = "result.json"
 
 
+def mesher_cells(text: str) -> dict:
+    """The cell counts in the mesher's report (<n>.cpt.stdout); pure: {cells, cells_fluid,
+    cells_solid}, {} without a report. The report's active volumes are what the solve's
+    <n>.info then calls Fluid cells and Solid cells (checked on a 2.6 M-cell run); cells is
+    the fluid count, which is the solve's Total cells when solids do not conduct heat."""
+    names = {"AV:     G.Fluid": "cells_fluid", "AV:     G.Solid": "cells_solid"}
+    found = {}
+    for line in (text or "").splitlines():
+        for head, name in names.items():
+            rest = line[len(head):] if line.startswith(head) else ""
+            if rest[:1] == " " and rest.strip().isdigit():
+                found[name] = int(rest.strip())   # the last report wins: a run may mesh twice
+    if "cells_fluid" in found:
+        found["cells"] = found["cells_fluid"]
+    return found
+
+
+def mesh_only_answer(reply: dict, directory: str | None) -> dict:
+    """A mesh-only run's answer: the cell counts from the mesher's report in the project's folder."""
+    counts = {}
+    try:
+        names = [n for n in os.listdir(directory) if n.lower().endswith(".cpt.stdout")] if directory else []
+        if names:
+            path = max((os.path.join(directory, n) for n in names), key=os.path.getmtime)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                counts = mesher_cells(fh.read())
+    except OSError:
+        counts = {}
+    reply.update(counts)
+    if "cells" not in counts:
+        reply["cells_note"] = "the mesher's report (<n>.cpt.stdout) in the project's folder gave no cell count"
+    reply["directory"] = directory
+    return reply
+
+
 def flow_solve(session, timeout_s: float = SOLVE_TIMEOUT_S, force: bool = False, case=None,
-               cpus: int | None = None) -> dict:
+               cpus: int | None = None, mesh_only: bool = False) -> dict:
     """The whole solve in one blocking call (scripts and tests); the MCP tool runs
     solve_begin / solve_run / solve_end itself so that the COM thread is free meanwhile."""
-    request = solve_begin(session, force, case, cpus)
+    request = solve_begin(session, force, case, cpus, mesh_only=mesh_only)
     seen = {}
     try:
         reply = solve_run(request, lambda e: seen.update(e) if e.get("event") == "started" else None,
                           max(60.0, min(float(timeout_s), SOLVE_TIMEOUT_S)))
+        if request.get("mesh_only"):
+            return mesh_only_answer(reply, seen.get("directory"))
         if request.get("record"):
             reply["run"] = record_run(seen.get("directory"), request)
         return reply
@@ -925,19 +964,80 @@ def running_solves() -> list:
 
 # --- the mesh as it is, and as the solver gets it -------------------------------------------------------
 #
-# No API writes a control plane's stretch ratio or the thin-channel refinement level, and
-# none reads them from the project (verified on Flow Simulation 2025: NIK lists two mesh
-# parameters in the automatic mode - level and gap; the classic add-in API's
-# GlobalMeshSettings.GetParameter answers E_FAIL for every parameter type, in both
-# modes). They follow from switches of the automatic mesh that a project inherits from
-# the template or the project it was made from. What can be done, and is done here:
-# - read: the classic API's base-mesh grid lines (live), and the solver's settings file,
-#   which Flow writes on demand without meshing (UpdateConfigAndDataFiles) - the truth;
-# - write: level, gap (also switching it on and off, which NIK cannot), domain, and
-#   the automatic / manual switch (manual keeps the present mesh as it is);
-# - hold: compare the file with a specification and say what differs.
-# A project with other hidden switches is not repaired - it is made anew from a project
-# or a template that has the right ones (flow_create_from_case).
+# Three APIs, none complete (verified on Flow Simulation 2025 SP3):
+# - NIK lists two mesh parameters in the automatic mode - level and gap;
+# - the classic add-in API switches automatic / manual, the gap on and off, the domain,
+#   and reads the base mesh's grid lines; its GlobalMeshSettings.GetParameter answers E_FAIL;
+# - the EFD API writes the global mesh's refinement settings and cell counts (MESH_WRITABLE),
+#   but in the automatic mode Flow derives them again from the level whenever the level
+#   changes, so they are written only to a manual mesh.
+# No API writes a control plane (its cell count and stretch ratio): the planes come with the
+# project or template a project is made from (flow_create_from_case).
+# What is done here: read the solver's settings file, which Flow writes on demand without
+# meshing (UpdateConfigAndDataFiles) - the truth; write what the APIs write; hold the file
+# against a specification and say what differs.
+
+# solver-file key -> (EFD efdParameterType, kind). Written and read back in the solver's file
+# on 2026-12-08: CaptureLevel, CellPerGap, MaxThinChannelRefinementLevel,
+# ToleranceCriteriaRefinementLevel, CurvatureRefinementCriteria, Nx/Ny/Nz; the rest by the
+# type library's names (flow_mesh_set reads every one back from the file all the same).
+MESH_WRITABLE = {
+    "CaptureLevel": (124, "int"), "CellPerGap": (123, "int"), "MaxThinChannelRefinementLevel": (131, "int"),
+    "ToleranceCriteriaRefinementLevel": (125, "int"), "CurvatureRefinementCriteria": (121, "curvature"),
+    "EnableThinChannelRefinement": (118, "bool"), "RefineAllCells": (112, "bool"),
+    "RefineAllFluidCells": (113, "bool"), "RefineAllPartialCells": (114, "bool"),
+    "RefineAllSolidCells": (115, "bool"), "EnableMaximumChannelsThickness": (116, "bool"),
+    "EnableMinimumChannelsThickness": (117, "bool"), "MaximumChannelsThickness": (119, "length"),
+    "MinimumChannelsThickness": (120, "length"), "PartialCellsRefinementLevel": (126, "int"),
+    "FluidCellsRefinementLevel": (127, "int"), "SolidCellsRefinementLevel": (128, "int"),
+    "AllCellsRefinementLevel": (129, "int"),
+}
+CELL_TYPES = (243, 244, 245)  # efdGlobal_Nx, _Ny, _Nz
+
+
+def curvature_angle(criteria) -> float:
+    """The curvature refinement angle (radians) the EFD API takes, from the solver file's
+    CurvatureRefinementCriteria, which is 2 (1 - cos angle) (0.15 <-> 0.3898 rad, 22.3 deg)."""
+    c = float(criteria)
+    if not 0.0 <= c <= 4.0:
+        raise SolidWorksError(f"CurvatureRefinementCriteria {criteria} is out of range (0..4; it is "
+                              "2 (1 - cos angle) of the curvature refinement angle).")
+    return math.acos(1.0 - c / 2.0)
+
+
+def mesh_writes(refinement: dict | None, cells) -> tuple:
+    """What flow_mesh_set writes through the EFD API: ([[type, kind, value], ...], written
+    keys). Refinement keys it cannot write are left to be held; a bad value is refused."""
+    values, keys = [], []
+    for key, value in (refinement or {}).items():
+        if key not in MESH_WRITABLE or value is None:
+            continue
+        ptype, kind = MESH_WRITABLE[key]
+        if kind == "bool":
+            if value not in (0, 1, True, False):
+                raise SolidWorksError(f"refinement.{key} is a switch: 0 or 1.")
+            values.append([ptype, "bool", bool(value)])
+        elif kind == "int":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+                raise SolidWorksError(f"refinement.{key} is a whole number, not {value!r}.")
+            low, high = (1, 1000) if key == "CellPerGap" else (0, 9)
+            if not low <= int(value) <= high:
+                raise SolidWorksError(f"refinement.{key} is {low}..{high}, not {value}.")
+            values.append([ptype, "int", int(value)])
+        elif kind == "curvature":
+            values.append([ptype, "float", curvature_angle(value)])
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise SolidWorksError(f"refinement.{key} is a length in metres, 0 or more.")
+            values.append([ptype, "float", float(value)])
+        keys.append(key)
+    if cells is not None:
+        if not isinstance(cells, (list, tuple)) or len(cells) != 3 or any(
+                isinstance(n, bool) or not isinstance(n, (int, float)) or int(n) != n or n < 1 for n in cells):
+            raise SolidWorksError("cells is the base mesh's cell counts [nx, ny, nz], whole numbers from 1.")
+        values += [[t, "int", int(n)] for t, n in zip(CELL_TYPES, cells)]
+        keys.append("cells")
+    return values, keys
 
 
 def ensure_addin(session):
@@ -1066,6 +1166,9 @@ def mesh_spec(spec) -> dict:
     for key in ("cells", "planes", "refinement", "min_wall_m"):
         if spec.get(key) is not None:
             out["expect"][key] = spec[key]
+    if spec.get("refinement") is not None and not isinstance(spec["refinement"], dict):
+        raise SolidWorksError("refinement is an object of the solver file's names, as flow_mesh_get shows them.")
+    out["write"], out["write_keys"] = mesh_writes(spec.get("refinement"), spec.get("cells"))
     return out
 
 
@@ -1129,6 +1232,19 @@ def flow_mesh_set(session, spec: dict, force: bool = False) -> dict:
         except SolidWorksError as exc:
             raise SolidWorksError(f"{exc}" + (f" Already set: {done}." if done else "")) from None
     reply = {"ok": True, "project": name, "set": done}
+    if wanted["write"]:
+        project = _classic_project(session)
+        manual = not bool(project.AutomaticMeshDefinition)
+        project = None
+        if manual:
+            try:
+                _call(session, _request(session, "mesh_write", values=wanted["write"]))
+            except SolidWorksError as exc:
+                raise SolidWorksError(f"{exc}" + (f" Already set: {done}." if done else "")) from None
+            done["written"] = wanted["write_keys"]
+        else:
+            reply["not_written"] = (f"{wanted['write_keys']}: the mesh is automatic, and Flow derives these from "
+                                    "the level; give automatic: false to write them (they are held below).")
     got = flow_mesh_get(session, True, force)
     reply.update({k: got[k] for k in ("mesh_level", "live", "solver", "fingerprint", "solver_file") if k in got})
     if wanted["expect"]:
@@ -1142,10 +1258,11 @@ def flow_mesh_set(session, spec: dict, force: bool = False) -> dict:
             shown = "; ".join(f"{d['key']}: {d['have']} (wanted {d['want']})" for d in found[:8])
             raise SolidWorksError(
                 f"The mesh of '{name}' is not the specified one in {len(found)} place(s): {shown}"
-                f"{' ...' if len(found) > 8 else ''}. Written: {done or 'nothing'}. What remains is decided by "
-                "switches of the automatic mesh that no API writes; they come with the project or template a "
-                "project is made from - make the project with flow_create_from_case (a clone of the reference "
-                "project, or a template made from it).")
+                f"{' ...' if len(found) > 8 else ''}. Written: {done or 'nothing'}. "
+                + (reply["not_written"] + " " if reply.get("not_written") else "")
+                + "Control planes (their cells and ratios) and the switches no API writes come with the project "
+                "or template a project is made from - make the project with flow_create_from_case (a clone of "
+                "the reference project, or a template made from it).")
     return reply
 
 

@@ -52,6 +52,13 @@ P_BC_TYPE, P_MESH_LEVEL, P_GAP = 41, 7, 8
 DOMAIN = {"xmin": 1, "xmax": 2, "ymin": 3, "ymax": 4, "zmin": 5, "zmax": 6}  # nikComputationalDomain*
 P_PRESSURE, P_TEMPERATURE, P_VX, P_VY, P_VZ = 9, 10, 11, 12, 13
 NO_ERROR = 0
+# The EFD API (EFDApi.tlb, Flow's newer one) is the only one that writes the global mesh's
+# refinement settings and its cell counts: NIK lists two mesh parameters, the classic API
+# answers E_FAIL. Its application object is in the running object table as
+# "<SolidWorks pid>EFDApiLibROT"; late binding needs no registered type library.
+EFD_ROT = "EFDApiLibROT"
+EFD_APPLICATION = "{BC5E50E5-ADEA-41E5-8019-2A7CACF6B3EB}"
+EFD_GLOBAL_MESH = 1  # IGeneralSettings.GetDefaultMeshSettings: the project's global mesh
 LOG = os.path.join(os.environ.get("TEMP", ""), "ngp.log")
 
 
@@ -116,7 +123,8 @@ class Flow:
         self.base = self.nik.IBaseApiObject(win32com.client.Dispatch("NIKCommonApi2.BaseApiObject")._oleobj_)
         if not self.base.LoadProductAPI(product_key()):
             raise Refused("The Flow Simulation API would not load for this Flow installation.")
-        attached = self.base.Attach2RunningObject2(int(request["pid"]))
+        self.pid = int(request["pid"])
+        attached = self.base.Attach2RunningObject2(self.pid)
         if attached is None:
             raise Refused("The Flow Simulation API could not attach to SolidWorks; is the Flow Simulation "
                           "add-in on (Tools > Add-Ins)?")
@@ -429,6 +437,60 @@ class Flow:
             reply["warnings"] = warnings
         return reply
 
+    def efd_project(self):
+        """The EFD API's active project of THIS document, checked to be NIK's active one."""
+        import pythoncom
+        import pywintypes
+        from win32com.client import dynamic
+
+        rot, ctx = pythoncom.GetRunningObjectTable(), pythoncom.CreateBindCtx(0)
+        want = f"{int(self.pid)}{EFD_ROT}"
+        found = None
+        for moniker in rot.EnumRunning():
+            if moniker.GetDisplayName(ctx, None) == want:
+                found = rot.GetObject(moniker)
+                break
+        if found is None:
+            raise Refused("Flow's EFD API is not running in this SolidWorks (no EFDApiLibROT entry); the mesh's "
+                          "refinement settings and cell counts are written through it.")
+        app = dynamic.Dispatch(found.QueryInterface(pywintypes.IID(EFD_APPLICATION), pythoncom.IID_IDispatch))
+        doc = app.GetActiveDoc()
+        mine = os.path.basename(self.doc.GetPathName() or "")
+        if doc is None or str(doc.GetTitle()).lower() != mine.lower():
+            raise Refused(f"Flow's EFD API sees another active document ({doc.GetTitle() if doc else 'none'}), "
+                          f"not '{mine}'.")
+        proj = doc.GetActiveProject()
+        name = self.active_name()
+        if proj is None or str(proj.GetName()) != name:
+            raise Refused(f"Flow's EFD API has another active project ({proj.GetName() if proj else 'none'}), "
+                          f"not '{name}'.")
+        return proj
+
+    def mesh_write(self, request: dict) -> dict:
+        """Write global-mesh parameters through the EFD API: request["values"] is
+        [[efdParameterType, kind ('int' | 'float' | 'bool'), value], ...]; each is read back."""
+        mesh = self.efd_project().GetGeneralSettings().GetDefaultMeshSettings(EFD_GLOBAL_MESH)
+        if mesh is None:
+            raise Refused("Flow's EFD API gave no global mesh settings for the project.")
+        done = []
+        for ptype, kind, value in request["values"]:
+            p = mesh.GetParameter(int(ptype))
+            if p is None:
+                raise Refused(f"The global mesh has no parameter {ptype}." + (f" Written: {done}." if done else ""))
+            if kind == "bool":
+                taken = p.SetBooleanValue(bool(value))
+                ok, have = p.GetBooleanValue()
+                same = ok and bool(have) == bool(value)
+            else:
+                taken = p.SetValue(float(int(value)) if kind == "int" else float(value))
+                ok, have = p.GetValue()
+                same = ok and abs(float(have) - float(value)) <= 1e-12 * max(1.0, abs(float(value)))
+            if not taken or not same:
+                raise Refused(f"Flow did not take mesh parameter {ptype} = {value} (reads back {have})."
+                              + (f" Written: {done}." if done else ""))
+            done.append([int(ptype), have])
+        return {"project": self.active_name(), "written": done}
+
     def local_levels(self, f) -> dict:
         return {kind: self.read(f, ptype, integer=True) for kind, ptype in LOCAL_MESH_LEVELS.items()}
 
@@ -610,6 +672,14 @@ class Flow:
             self.hold_to_case(proj, request)
         emit({"event": "started", "project": proj.Name, "directory": self.folder(proj)})
         t0 = time.time()
+        if request.get("mesh_only"):
+            if not proj.CreateMesh2(True, True):
+                raise Refused(self.rebuild_error(proj, offset, "Flow did not mesh"))
+            reply = {"project": proj.Name, "mesh_only": True, "mesh_s": round(time.time() - t0, 1)}
+            warnings = log_warnings(offset)
+            if warnings:
+                reply["warnings"] = warnings
+            return reply
         if request.get("cpus"):
             params = self.wrap(proj.CreateSolveParameters(), "ISolveParameters")
             params.BuildMesh, params.Recalculate, params.CloseMonitor = True, True, True
@@ -714,7 +784,7 @@ class Flow:
             return None
 
 
-OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "set_conditions", "set_domain", "settings",
+OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "mesh_write", "set_conditions", "set_domain", "settings",
        "activate", "clone", "delete", "solve", "goals", "info", "prepare")
 
 CLAIM_FILE = "mcp_owner.json"

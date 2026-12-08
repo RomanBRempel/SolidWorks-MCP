@@ -136,3 +136,57 @@ def test_a_project_from_a_template_gets_the_case_s_local_meshes_it_lacks():
     case = {"local_meshes": [{"name": "LM_box", "box_m": BOX, "levels": {"fluid": 3}}]}
     assert flow.missing_local_meshes(case, []) == case["local_meshes"]
     assert flow.missing_local_meshes(case, [{"name": "lm_box", "type": "local_mesh"}]) == []
+
+
+# --- the global mesh's refinement and cell counts, written through the EFD API -----------------------
+
+
+def test_the_curvature_criteria_is_two_one_minus_cos_of_the_angle():
+    import math
+    assert flow.curvature_angle(0.1499999999999999) == pytest.approx(0.3897607327974747, rel=1e-12)
+    assert 2 * (1 - math.cos(flow.curvature_angle(0.2448))) == pytest.approx(0.2448)
+    assert flow.curvature_angle(0) == 0.0
+    with pytest.raises(SolidWorksError, match="out of range"):
+        flow.curvature_angle(5)
+
+
+def test_writable_refinement_and_cells_become_efd_values_and_the_rest_is_held():
+    values, keys = flow.mesh_writes({"CaptureLevel": 2, "CellPerGap": 6, "EnableThinChannelRefinement": 1,
+                                     "ChannelRefinementMethod": 0, "ToleranceCriteriaValue": 0.01}, [30, 20, 25])
+    assert keys == ["CaptureLevel", "CellPerGap", "EnableThinChannelRefinement", "cells"]
+    assert values == [[124, "int", 2], [123, "int", 6], [118, "bool", True],
+                      [243, "int", 30], [244, "int", 20], [245, "int", 25]]
+    assert flow.mesh_writes(None, None) == ([], [])
+
+
+@pytest.mark.parametrize("refinement, cells", [({"CaptureLevel": 10}, None), ({"CaptureLevel": 1.5}, None),
+                                               ({"CellPerGap": 0}, None), ({"EnableThinChannelRefinement": 2}, None),
+                                               (None, [10, 10]), (None, [10, 0, 10]), (None, [10, 10.5, 10])])
+def test_bad_refinement_or_cells_are_refused(refinement, cells):
+    with pytest.raises(SolidWorksError):
+        flow.mesh_writes(refinement, cells)
+
+
+def test_a_case_s_mesh_block_is_written_when_the_mesh_is_manual():
+    spec = flow.mesh_spec(fc.mesh_of(flat_of(config())))
+    assert "cells" in spec["write_keys"] and spec["expect"]["refinement"]
+
+
+# --- a mesh-only run: the cell counts from the mesher's report -----------------------------------------
+
+MESHER_REPORT = """MESHER TOPOLOGY DATA:
+
+BRICKS: Total                 2874094
+BRICKS: Fluid                 2619711
+BRICKS: Fluid Partial         344500
+AV:     G.Total               3219174
+AV:     G.Fluid               2620257
+AV:     G.Solid               598917
+AV:     G.Fluid Thin Profile    0.00 % (34)
+"""
+
+
+def test_the_mesher_report_gives_the_solve_s_cell_counts():
+    # the solve of this mesh reported Total cells 2620257, Solid cells 598917
+    assert flow.mesher_cells(MESHER_REPORT) == {"cells_fluid": 2620257, "cells_solid": 598917, "cells": 2620257}
+    assert flow.mesher_cells("") == {}
