@@ -43,11 +43,22 @@ NIK_TYPELIB = ("{CB182AE6-7258-43F3-B058-25ACFBD58535}", 0, 1, 0)
 FEATURE_TYPES = {2: "boundary_condition", 3: "surface_source", 4: "volume_source", 5: "rotating_region",
                  8: "solid_material", 11: "fluid_subdomain", 12: "surface_goal", 13: "volume_goal",
                  14: "local_mesh"}
-BOUNDARY_CONDITION, SURFACE_GOAL = 2, 12
+BOUNDARY_CONDITION, SURFACE_GOAL, LOCAL_MESH = 2, 12, 14
+# nikParametersTypes_e of a local mesh's "Refining cells" levels; nikFTR_topology for SetCuboid
+LOCAL_MESH_LEVELS = {"fluid": 67, "solid": 68, "partial": 69}
+P_ADJUST_CHANNELS = 82
+FTR_TOPOLOGY = 0
 P_BC_TYPE, P_MESH_LEVEL, P_GAP = 41, 7, 8
 DOMAIN = {"xmin": 1, "xmax": 2, "ymin": 3, "ymax": 4, "zmin": 5, "zmax": 6}  # nikComputationalDomain*
 P_PRESSURE, P_TEMPERATURE, P_VX, P_VY, P_VZ = 9, 10, 11, 12, 13
 NO_ERROR = 0
+# The EFD API (EFDApi.tlb, Flow's newer one) is the only one that writes the global mesh's
+# refinement settings and its cell counts: NIK lists two mesh parameters, the classic API
+# answers E_FAIL. Its application object is in the running object table as
+# "<SolidWorks pid>EFDApiLibROT"; late binding needs no registered type library.
+EFD_ROT = "EFDApiLibROT"
+EFD_APPLICATION = "{BC5E50E5-ADEA-41E5-8019-2A7CACF6B3EB}"
+EFD_GLOBAL_MESH = 1  # IGeneralSettings.GetDefaultMeshSettings: the project's global mesh
 LOG = os.path.join(os.environ.get("TEMP", ""), "ngp.log")
 
 
@@ -112,7 +123,8 @@ class Flow:
         self.base = self.nik.IBaseApiObject(win32com.client.Dispatch("NIKCommonApi2.BaseApiObject")._oleobj_)
         if not self.base.LoadProductAPI(product_key()):
             raise Refused("The Flow Simulation API would not load for this Flow installation.")
-        attached = self.base.Attach2RunningObject2(int(request["pid"]))
+        self.pid = int(request["pid"])
+        attached = self.base.Attach2RunningObject2(self.pid)
         if attached is None:
             raise Refused("The Flow Simulation API could not attach to SolidWorks; is the Flow Simulation "
                           "add-in on (Tools > Add-Ins)?")
@@ -297,7 +309,8 @@ class Flow:
         """Delete the items a template brought along that hold no geometry of THIS model -
         or, when every one of them claims references and the project still does not
         rebuild, all of them: they came with the template, not from this model."""
-        items = self.face_bound(proj)
+        # a local mesh on a box holds no geometry and belongs to the setup, not to the model
+        items = [(f, names) for f, names in self.face_bound(proj) if f.Type != LOCAL_MESH]
         loose = [(f, names) for f, names in items if not names] or items
         dropped = []
         for f, names in loose:
@@ -393,6 +406,112 @@ class Flow:
         if request.get("calculate") is not None and g.SetValueToCalculate(request["calculate"]) != NO_ERROR:
             raise Refused("Flow refused that value to calculate (min/max/average/bulk_average) for this goal.")
         return self._place(proj, f, request.get("name"))
+
+    def add_local_mesh(self, request: dict) -> dict:
+        """A local mesh on a box (metres, model coordinates): the documented NIK route - a
+        temporary local-mesh item, its refinement levels, ITopologyBasedFeature.SetCuboid."""
+        proj = self.project()
+        f = self.wrap(proj.CreateTemporaryFeature(LOCAL_MESH), "IFeature")
+        for kind, value in (request.get("levels") or {}).items():
+            self.set(f, LOCAL_MESH_LEVELS[kind], value, f"the {kind} refinement level", integer=True)
+        if request.get("channels") is not None:
+            self.set_bool(f, P_ADJUST_CHANNELS, request["channels"], "the channel refinement switch")
+        box = request["box"]
+        topo = self.wrap(f.GetInterface("ITopologyBasedFeature"), "ITopologyBasedFeature")
+        # the help calls the answer a VARIANT_BOOL; the type library and Flow 2025 SP3 answer an
+        # error code, 0 = done (verified 2026-12-07)
+        code = topo.SetCuboid(FTR_TOPOLOGY, *(float(box[k]) for k in ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")))
+        if code != NO_ERROR:
+            raise Refused(f"Flow refused the box of the local mesh (error {code}).")
+        if request.get("name"):
+            f.SetName(request["name"])
+        offset = log_offset()
+        if not proj.AddTemporaryFeature(f):
+            raise Refused("Flow did not add the local mesh to the project.")
+        reply = {"name": f.Name, "box_m": box, "levels": self.local_levels(f), "features": self.features(proj)}
+        if request.get("name") and f.Name != request["name"]:
+            reply["name_refused"] = f"Flow kept its own name instead of '{request['name']}' (in use, or not allowed)."
+        reply["parameters"] = self.parameter_types(f)
+        warnings = log_warnings(offset)
+        if warnings:
+            reply["warnings"] = warnings
+        return reply
+
+    def efd_project(self):
+        """The EFD API's active project of THIS document, checked to be NIK's active one."""
+        import pythoncom
+        import pywintypes
+        from win32com.client import dynamic
+
+        rot, ctx = pythoncom.GetRunningObjectTable(), pythoncom.CreateBindCtx(0)
+        want = f"{int(self.pid)}{EFD_ROT}"
+        found = None
+        for moniker in rot.EnumRunning():
+            if moniker.GetDisplayName(ctx, None) == want:
+                found = rot.GetObject(moniker)
+                break
+        if found is None:
+            raise Refused("Flow's EFD API is not running in this SolidWorks (no EFDApiLibROT entry); the mesh's "
+                          "refinement settings and cell counts are written through it.")
+        app = dynamic.Dispatch(found.QueryInterface(pywintypes.IID(EFD_APPLICATION), pythoncom.IID_IDispatch))
+        doc = app.GetActiveDoc()
+        mine = os.path.basename(self.doc.GetPathName() or "")
+        if doc is None or str(doc.GetTitle()).lower() != mine.lower():
+            raise Refused(f"Flow's EFD API sees another active document ({doc.GetTitle() if doc else 'none'}), "
+                          f"not '{mine}'.")
+        proj = doc.GetActiveProject()
+        name = self.active_name()
+        if proj is None or str(proj.GetName()) != name:
+            raise Refused(f"Flow's EFD API has another active project ({proj.GetName() if proj else 'none'}), "
+                          f"not '{name}'.")
+        return proj
+
+    def mesh_write(self, request: dict) -> dict:
+        """Write global-mesh parameters through the EFD API: request["values"] is
+        [[efdParameterType, kind ('int' | 'float' | 'bool'), value], ...]; each is read back."""
+        mesh = self.efd_project().GetGeneralSettings().GetDefaultMeshSettings(EFD_GLOBAL_MESH)
+        if mesh is None:
+            raise Refused("Flow's EFD API gave no global mesh settings for the project.")
+        done = []
+        for ptype, kind, value in request["values"]:
+            p = mesh.GetParameter(int(ptype))
+            if p is None:
+                raise Refused(f"The global mesh has no parameter {ptype}." + (f" Written: {done}." if done else ""))
+            if kind == "bool":
+                taken = p.SetBooleanValue(bool(value))
+                ok, have = p.GetBooleanValue()
+                same = ok and bool(have) == bool(value)
+            else:
+                taken = p.SetValue(float(int(value)) if kind == "int" else float(value))
+                ok, have = p.GetValue()
+                same = ok and abs(float(have) - float(value)) <= 1e-12 * max(1.0, abs(float(value)))
+            if not taken or not same:
+                raise Refused(f"Flow did not take mesh parameter {ptype} = {value} (reads back {have})."
+                              + (f" Written: {done}." if done else ""))
+            done.append([int(ptype), have])
+        return {"project": self.active_name(), "written": done}
+
+    def local_levels(self, f) -> dict:
+        return {kind: self.read(f, ptype, integer=True) for kind, ptype in LOCAL_MESH_LEVELS.items()}
+
+    def set_bool(self, owner, kind: int, value: bool, label: str):
+        p = self.parameter(owner, kind)
+        code = p.SetBoolValue(bool(value))
+        if code != NO_ERROR:
+            raise Refused(f"Flow refused {label} = {value} (error {code}).")
+
+    def parameter_types(self, owner) -> list:
+        """The nikParametersTypes_e of every parameter an item has (what can be set on it)."""
+        pf = owner.GetInterface("IParametrizedFeature")
+        if pf is None:
+            return []
+        out = []
+        e = self.wrap(pf, "IParametrizedFeature").EnumParameters()
+        p = e.Next() if e is not None else None
+        while p is not None:
+            out.append(int(self.wrap(p, "IParameter").Type))
+            p = e.Next()
+        return out
 
     def _place(self, proj, f, name) -> dict:
         topo = self.wrap(f.GetInterface("ITopologyBasedFeature"), "ITopologyBasedFeature")
@@ -553,6 +672,14 @@ class Flow:
             self.hold_to_case(proj, request)
         emit({"event": "started", "project": proj.Name, "directory": self.folder(proj)})
         t0 = time.time()
+        if request.get("mesh_only"):
+            if not proj.CreateMesh2(True, True):
+                raise Refused(self.rebuild_error(proj, offset, "Flow did not mesh"))
+            reply = {"project": proj.Name, "mesh_only": True, "mesh_s": round(time.time() - t0, 1)}
+            warnings = log_warnings(offset)
+            if warnings:
+                reply["warnings"] = warnings
+            return reply
         if request.get("cpus"):
             params = self.wrap(proj.CreateSolveParameters(), "ISolveParameters")
             params.BuildMesh, params.Recalculate, params.CloseMonitor = True, True, True
@@ -657,7 +784,7 @@ class Flow:
             return None
 
 
-OPS = ("create_project", "add_boundary_condition", "add_goal", "set_conditions", "set_domain", "settings",
+OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "mesh_write", "set_conditions", "set_domain", "settings",
        "activate", "clone", "delete", "solve", "goals", "info", "prepare")
 
 CLAIM_FILE = "mcp_owner.json"

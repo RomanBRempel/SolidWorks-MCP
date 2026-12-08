@@ -124,7 +124,7 @@ def test_the_worker_knows_prepare():
 def test_mesh_spec_takes_plain_settings_and_a_solver_block():
     spec = flow.mesh_spec({"mesh_level": 5, "min_gap_mm": 10, "domain_m": {"x": [-1, 1]}, "automatic": True})
     assert spec == {"expect": {}, "mesh_level": 5, "min_gap_mm": 10.0, "domain_m": {"xmin": -1.0, "xmax": 1.0},
-                    "automatic": True}
+                    "automatic": True, "write": [], "write_keys": []}
     assert flow.mesh_spec({"min_gap_mm": None})["min_gap_mm"] is None
     block = fc.mesh_of(fc.parse_config(config()))
     spec = flow.mesh_spec(block)

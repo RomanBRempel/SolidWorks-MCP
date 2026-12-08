@@ -29,7 +29,7 @@ from . import (apiref, assembly, batch, bodies as bodies_mod, cavity, chain, con
 
 __all__ = ["register"]
 
-RBR_VERSION = "1.15.0"
+RBR_VERSION = "1.17.0"
 
 INSTRUCTIONS = """
 
@@ -1556,6 +1556,25 @@ def register(server) -> None:
         return await _timed(flow.flow_add_goal, session, kind, faces, value, name, timeout_s=330)
 
     @mcp.tool()
+    async def flow_add_local_mesh(box_m: dict | list, level: int | None = None, name: str | None = None,
+                                  fluid_level: int | None = None, solid_level: int | None = None,
+                                  partial_level: int | None = None, channels: bool | None = None) -> dict:
+        """Add a local mesh to the active Flow project: a box of model coordinates in metres,
+        box_m {'x': [min, max], 'y': [...], 'z': [...]} or [xmin, xmax, ymin, ymax, zmin, zmax]
+        (all six sides), and its refinement - Flow's levels of refining cells inside the box,
+        0..9: level sets fluid and partial cells (those a new local mesh refines), fluid_level /
+        partial_level override one; solid_level only when asked - a new local mesh has its
+        solid-cell switch off and no API turns it on, so it is reported, not taken.
+        channels: switch the local channel refinement on / off
+        (None leaves Flow's default). Then Flow writes the solver's settings file and the reply
+        shows the local mesh as the solver has it (solver: name, box_m, levels, channels),
+        verified (box and levels as asked; else differences + warning) and the fingerprints:
+        a local mesh is part of the mesh fingerprint, of a case made from the project
+        (flow_case_from_project) and of every project flow_create_from_case makes from it."""
+        return await _timed(flow.flow_add_local_mesh, session, box_m, level, name, fluid_level, solid_level,
+                            partial_level, channels, timeout_s=660)
+
+    @mcp.tool()
     async def flow_set_conditions(velocity_mps: list | None = None, pressure_pa: float | None = None,
                                   temperature_k: float | None = None, mesh_level: int | None = None,
                                   domain_m: dict | list | None = None, min_gap_mm: float | None = None) -> dict:
@@ -1600,7 +1619,7 @@ def register(server) -> None:
 
     @mcp.tool()
     async def flow_solve(timeout_s: float = 120.0, case: str | None = None, force: bool = False,
-                         cpus: int | None = None) -> dict:
+                         cpus: int | None = None, mesh_only: bool = False) -> dict:
         """Save the document, mesh and solve the active Flow project, and return its goals
         {name, value, unit} (SI). SolidWorks is NOT held while it runs: the solver is a process
         of its own, and every other tool - also on other documents - works meanwhile.
@@ -1620,11 +1639,15 @@ def register(server) -> None:
         because the reply detached. When it ends the results are loaded into SolidWorks
         (Flow's Results node, `results_loaded`). A refused solve names Flow's reason (e.g. no
         pressure condition on an internal flow). While it runs, leave the solving document's
-        Flow project alone (no flow_set_conditions / flow_delete on it)."""
+        Flow project alone (no flow_set_conditions / flow_delete on it).
+        mesh_only=True builds the mesh and stops (seconds, not the solve's hour): the answer
+        gives cells (the solve's Total cells for solids that do not conduct heat), cells_fluid,
+        cells_solid instead of goals;
+        nothing is recorded in the registry. case and force work as for a solve."""
         if worker is None:
             return {"ok": False, "error": "SolidWorks tools only work on Windows with SolidWorks."}
         def begin(s):
-            return flow.solve_begin(s, force, case, cpus)
+            return flow.solve_begin(s, force, case, cpus, mesh_only=mesh_only)
         begin.__name__ = "flow_solve"      # the journal's and the guard's name for the call
 
         begun = await _timed(begin, session, timeout_s=120)
@@ -1649,7 +1672,9 @@ def register(server) -> None:
                         seen.update(event)
                     on_event(event)
                 reply = flow.solve_run(request, on_event_seen)
-                if request.get("record"):
+                if request.get("mesh_only"):
+                    reply = flow.mesh_only_answer(reply, seen.get("directory"))
+                elif request.get("record"):
                     reply["run"] = flow.record_run(seen.get("directory"), request)
                 outcome = reply
                 return reply
@@ -1712,7 +1737,9 @@ def register(server) -> None:
         cells [nx, ny, nz], planes {x|y|z: {points_m, cells, ratios, manual}} (the control
         planes), refinement {CaptureLevel, CellPerGap, EnableThinChannelRefinement,
         MaxThinChannelRefinementLevel, CurvatureRefinementCriteria,
-        ToleranceCriteriaRefinementLevel, ...}; fingerprint {settings, mesh}: equal
+        ToleranceCriteriaRefinementLevel, ...}; domain_bc {xmin .. zmax: default | symmetry | type n}
+        (the condition on each face of the computational domain); solver_local_meshes [{name,
+        box_m, levels, channels}]; fingerprint {settings, mesh}: equal
         fingerprints = the same setup. local_meshes: the project's local mesh items.
         prepare=False reads the file as the last solve left it. In the automatic mode the
         base mesh follows the free stream: another angle of attack has other planes."""
@@ -1725,12 +1752,17 @@ def register(server) -> None:
         switched off - this tool can switch it on, flow_set_conditions cannot), domain_m:
         as in flow_set_conditions, automatic: true | false (false = manual: the mesh as it
         is now is kept and no longer follows the free stream)} - and/or the 'solver' block
-        of flow_mesh_get or the 'mesh' block of a case, whose cells, planes (points, cell
-        counts, ratios) and refinement levels are then HELD: a difference is an error that
-        names each one. Those cannot be written - no Flow API writes a control plane's
-        ratio or the thin-channel level; they follow from switches a project inherits from
-        the project or template it was made from. To get them right make the project with
-        flow_create_from_case."""
+        of flow_mesh_get or the 'mesh' block of a case. Its cells [nx, ny, nz] and refinement
+        {CaptureLevel, CellPerGap, MaxThinChannelRefinementLevel, ToleranceCriteriaRefinementLevel,
+        CurvatureRefinementCriteria (2 (1 - cos angle), as the solver file has it),
+        EnableThinChannelRefinement, RefineAll{,Fluid,Partial,Solid}Cells and their
+        *CellsRefinementLevel, Enable/Maximum/MinimumChannelsThickness} are WRITTEN when the
+        mesh is manual (automatic: false; an automatic mesh derives them from the level, so
+        there they are held and `not_written` says so). Everything given - also the control
+        planes (points, cell counts, ratios), which no Flow API writes - is then HELD: a
+        difference is an error that names each one. Planes come with the project or template
+        a project is made from: make it with flow_create_from_case.
+        Then flow_solve(mesh_only=True) gives the cell count in seconds."""
         return await _timed(flow.flow_mesh_set, session, spec, force, timeout_s=900)
 
     @mcp.tool()

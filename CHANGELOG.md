@@ -5,6 +5,43 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (rbr 1.17.0) - Flow: the global mesh's refinement and cell counts written; a mesh-only run
+Verified with unit tests and live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-08, a scratch box part).
+
+- `flow_mesh_set` now WRITES the global mesh's cell counts (`cells` [nx, ny, nz]) and refinement
+  settings (`refinement`: CaptureLevel, CellPerGap, MaxThinChannelRefinementLevel,
+  ToleranceCriteriaRefinementLevel, CurvatureRefinementCriteria, EnableThinChannelRefinement, the
+  refine-all switches and levels, the channel thickness limits) when the mesh is manual, through
+  Flow's EFD API (`IGlobalMeshSettings.GetParameter(efdParameterType).SetValue`, late bound from
+  the running object table, no type library registration needed). Each value is read back from
+  the API and from the solver's settings file. An automatic mesh derives these from the level
+  again whenever the level changes, so there they are held, not written (`not_written`).
+  The solver file's CurvatureRefinementCriteria is 2 (1 - cos angle) of the angle the API takes.
+- No API writes a control plane (its cell count and ratio): NIK, the classic API and the EFD API
+  were searched; the planes stay held and come with the project or template a project is made from.
+- `flow_solve(mesh_only=True)`: builds the mesh and stops (NIK `CreateMesh2`); the answer gives
+  `cells`, `cells_fluid`, `cells_solid` from the mesher's report (`<n>.cpt.stdout`; its active
+  volumes are what the solve's report calls Fluid and Solid cells). Nothing is recorded.
+
+### Added (rbr 1.16.0) - Flow: a local mesh on a box; domain face conditions and local meshes in cases
+Verified with unit tests and live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-07, a scratch box part).
+
+- `flow_add_local_mesh(box_m, level, name, fluid_level, solid_level, partial_level, channels)`: a
+  local mesh on a box of model coordinates (NIK: a local-mesh item, its levels of refining cells,
+  `ITopologyBasedFeature.SetCuboid`). Flow 2025 answers SetCuboid with an error code (0 = done),
+  not the VARIANT_BOOL the help names. The solver's settings file is read back: the box (its
+  ExcelParameter types 1260..1265) and the levels are held against what was asked (`verified`,
+  `differences`). A new local mesh refines fluid and partial cells; its solid-cell switch is off
+  and no NIK parameter turns it on, so a solid level is reported, not taken.
+- Cases and fingerprints: the domain's face conditions (`ComputationalDomainSidesBCTypes`, e.g.
+  symmetry) and the local meshes join the mesh fingerprint when a project has them; a case lists
+  them (`domain_bc`, `local_meshes`). Runs without either keep their fingerprints (checked on 81
+  settings files of earlier runs). `flow_mesh_get` shows both.
+- `flow_create_from_case`: a project made from a template gets the case's local meshes it did
+  not bring (`local_meshes_added`); a clone carries them as it carries everything.
+- `create_project` no longer removes a template's local meshes when it clears items bound to
+  another model's faces.
+
 ### Added (rbr 1.15.0) - plans: many tool calls in one (sw_batch), the document in one read (sw_context), tools in scripts
 Verified with unit tests (pure, on fake tools) and live on SolidWorks 2025 SP3 (2026-12-07, 62
 documents open) through the whole server in a separate process (`tests/test_rbr_batch_live.py`,
