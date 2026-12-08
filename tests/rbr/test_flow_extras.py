@@ -211,3 +211,94 @@ def test_changing_a_local_mesh_needs_a_name_and_something_to_change():
 def test_the_worker_knows_how_to_change_and_delete_items():
     from solidworks_mcp.rbr import flow_worker
     assert {"local_mesh_set", "delete_item"} <= set(flow_worker.OPS)
+
+
+# --- finish conditions and going on from results -------------------------------------------------
+
+
+FINISH_XML = '''<?xml version="1.0" encoding="UTF-8"?>
+<settings product="FLOEFD" version ="1">
+<ConvergenceOptions index="0">
+<AnalWnd value="0.5"/>
+<AnalWndUnits value="0"/>
+<FinishCond value="{rule}"/>
+<MaxCPUTime value="36000"/>
+<MaxDV value="4"/>
+<MaxIter value="100"/>
+<UseConv value="1"/>
+<UseManualAnalWnd value="{window}"/>
+<UseManualMaxDV value="1"/>
+<UseMaxCPUTime value="1"/>
+<UseMaxDV value="1"/>
+<UseMaxIter value="0"/>
+<GoalsInfo index="0">
+<GoalInfo index="0">
+<Criteria value="-1"/>
+<CriteriaPercentage value="3"/>
+<CriteriaType value="0"/>
+<Goal_Use_In_Convergence value="1"/>
+<Name value="FX_body"/>
+</GoalInfo>
+<GoalInfo index="1">
+<Criteria value="0.5"/>
+<CriteriaType value="1"/>
+<Goal_Use_In_Convergence value="0"/>
+<Name value="FY_body"/>
+</GoalInfo>
+</GoalsInfo>
+</ConvergenceOptions>
+</settings>
+'''
+
+
+def test_the_finish_conditions_are_read_from_the_solver_file():
+    finish = fc.finish_of(flat_of(FINISH_XML.format(rule=0, window=1)))
+    assert finish["rule"] == "any" and finish["travels"] == 4 and finish["iterations"] is None
+    assert finish["cpu_s"] == 36000 and finish["goals_convergence"] is True
+    assert finish["analysis_window_travels"] == 0.5
+    assert finish["goals"] == {"FX_body": {"in_convergence": True, "criteria": "auto 3%"},
+                               "FY_body": {"in_convergence": False, "criteria": 0.5}}
+    assert fc.finish_of(flat_of(FINISH_XML.format(rule=1, window=0)))["analysis_window_travels"] == "auto"
+    assert fc.finish_of({}) == {}
+
+
+def test_the_finish_conditions_enter_the_extras_and_the_fingerprint():
+    a, b = flat_of(FINISH_XML.format(rule=0, window=1)), flat_of(FINISH_XML.format(rule=1, window=1))
+    assert fc.extras_of(a)["finish"]["rule"] == "any"
+    assert fc.fingerprint(a) != fc.fingerprint(b)
+
+
+def test_a_finish_request_takes_only_what_is_given():
+    assert flow.finish_request(rule="ALL", travels=2.2, goals={"FY_body": False}) == {
+        "rule": 1, "travels": 2.2, "goals": {"FY_body": False}}
+    assert flow.finish_request(iterations=150, drop=("cpu_s",), analysis_window_travels="auto") == {
+        "iterations": 150, "cpu_s": None, "analysis_window_travels": None}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"rule": "some"}, {"travels": 0}, {"travels": True}, {"iterations": 1.5}, {"cpu_s": -1},
+    {"analysis_window_travels": 0}, {"goals": {"F": 1}}, {"goals": ["F"]}, {"drop": ("time",)},
+])
+def test_bad_finish_requests_are_refused(kwargs):
+    with pytest.raises(SolidWorksError):
+        flow.finish_request(**kwargs)
+
+
+def test_what_the_solver_did_not_get_is_named():
+    finish = fc.finish_of(flat_of(FINISH_XML.format(rule=1, window=0)))
+    asked = flow.finish_request(rule="all", travels=4, analysis_window_travels="auto", drop=("iterations",),
+                                goals={"FX_body": True, "FY_body": False})
+    assert flow.finish_mismatch(finish, asked) == []
+    asked = flow.finish_request(rule="any", travels=2.2, goals={"FY_body": True, "FZ_body": False})
+    assert [d["key"] for d in flow.finish_mismatch(finish, asked)] == [
+        "rule", "travels", "goals.FY_body.in_convergence", "goals.FZ_body.in_convergence"]
+
+
+def test_mesh_only_and_resume_do_not_go_together():
+    with pytest.raises(SolidWorksError, match="not both"):
+        flow.solve_begin(None, mesh_only=True, resume=True)
+
+
+def test_the_worker_sets_finish_conditions():
+    from solidworks_mcp.rbr import flow_worker
+    assert "finish_set" in flow_worker.OPS

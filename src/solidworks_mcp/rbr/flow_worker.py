@@ -59,6 +59,9 @@ NO_ERROR = 0
 EFD_ROT = "EFDApiLibROT"
 EFD_APPLICATION = "{BC5E50E5-ADEA-41E5-8019-2A7CACF6B3EB}"
 EFD_GLOBAL_MESH = 1  # IGeneralSettings.GetDefaultMeshSettings: the project's global mesh
+EFD_FINISH = "{7CB965D5-5E35-4E02-AB2B-43956BB93B51}"   # IFinishingConditions
+EFD_GOAL = "{F88200BF-D4D7-4960-85F4-C552D887752D}"     # IGoal
+EFD_FEATURES = "{C28AB0EA-E3C1-44AA-A972-A35DE9CBEC04}" # IProjectFeatures
 LOG = os.path.join(os.environ.get("TEMP", ""), "ngp.log")
 
 
@@ -466,6 +469,65 @@ class Flow:
                           f"not '{name}'.")
         return proj
 
+    @staticmethod
+    def efd_as(obj, iid: str):
+        """An EFD object bound late to the interface `iid` (a member of a derived interface is
+        not found through the base one the API hands out)."""
+        import pythoncom
+        import pywintypes
+        from win32com.client import dynamic
+
+        raw = getattr(obj, "_oleobj_", obj)
+        return dynamic.Dispatch(raw.QueryInterface(pywintypes.IID(iid), pythoncom.IID_IDispatch))
+
+    def finish_set(self, request: dict) -> dict:
+        """When the solver stops (EFD IFinishingConditions) and which goals it waits for
+        (IGoal.UseInConvergence). request["finish"]: {rule 0 | 1, travels, iterations, cpu_s
+        (a number, or None to drop the condition), goals_convergence, analysis_window_travels
+        (a number, or None for Flow's own), goals {name: bool}}; only the keys given change."""
+        proj = self.efd_project()
+        fin = self.efd_as(proj.GetCalculationControlOptions().GetFinishConditions(), EFD_FINISH)
+        f = request["finish"]
+        if "rule" in f:
+            fin.SetFinishCondition(int(f["rule"]))
+        if "travels" in f:
+            fin.SetUseMaxTravels(f["travels"] is not None)
+            if f["travels"] is not None:
+                fin.SetManualMaxTravels(True)
+                fin.SetMaxTravels(float(f["travels"]))
+        if "iterations" in f:
+            fin.SetUseMaxIter(f["iterations"] is not None)
+            if f["iterations"] is not None:
+                fin.SetMaxIter(int(f["iterations"]))
+        if "cpu_s" in f:
+            fin.SetUseMaxCPUTime(f["cpu_s"] is not None)
+            if f["cpu_s"] is not None:
+                fin.SetMaxCPUTime(float(f["cpu_s"]))
+        if "goals_convergence" in f:
+            fin.SetUseGoalsConv(bool(f["goals_convergence"]))
+        if "analysis_window_travels" in f:
+            window = f["analysis_window_travels"]
+            fin.SetUseManualAnalysisWnd(window is not None)
+            if window is not None:
+                fin.SetAnalysisWndUnit(0)   # travels, as the settings file's AnalWndUnits 0
+                fin.SetAnalysisWnd(float(window))
+        goals = {}
+        if f.get("goals"):
+            features = self.efd_as(proj.GetFeatures(), EFD_FEATURES)
+            for name, use in f["goals"].items():
+                g = features.GetFeatureByName1(name)
+                if g is None:
+                    raise Refused(f"The project has no goal '{name}'." + (f" Set: {goals}." if goals else ""))
+                g = self.efd_as(g, EFD_GOAL)
+                g.put_UseInConvergence(bool(use))
+                goals[name] = bool(g.get_UseInConvergence())
+        return {"project": self.active_name(), "read_back": {
+            "rule": fin.GetFinishCondition(), "use_travels": fin.GetUseMaxTravels(), "travels": fin.GetMaxTravels(),
+            "use_iterations": fin.GetUseMaxIter(), "iterations": fin.GetMaxIter(),
+            "use_cpu": fin.GetUseMaxCPUTime(), "cpu_s": fin.GetMaxCPUTime(),
+            "goals_convergence": fin.GetUseGoalsConv(), "manual_window": fin.GetUseManualAnalysisWnd(),
+            "window": fin.GetAnalysisWnd(), "goals": goals}}
+
     def mesh_write(self, request: dict) -> dict:
         """Write global-mesh parameters through the EFD API: request["values"] is
         [[efdParameterType, kind ('int' | 'float' | 'bool'), value], ...]; each is read back."""
@@ -723,7 +785,17 @@ class Flow:
             if warnings:
                 reply["warnings"] = warnings
             return reply
-        if request.get("cpus"):
+        if request.get("resume"):
+            # go on from the present results: no new mesh, no fresh start
+            if not self.last_results(proj):
+                raise Refused(f"Project '{proj.Name}' has no results to go on from: flow_solve it first.")
+            params = self.wrap(proj.CreateSolveParameters(), "ISolveParameters")
+            params.BuildMesh, params.Recalculate, params.CloseMonitor = False, False, True
+            params.TakePrevResults = True
+            if request.get("cpus"):
+                params.cpus = int(request["cpus"])
+            solved = proj.Solve3(params)
+        elif request.get("cpus"):
             params = self.wrap(proj.CreateSolveParameters(), "ISolveParameters")
             params.BuildMesh, params.Recalculate, params.CloseMonitor = True, True, True
             params.cpus = int(request["cpus"])
@@ -827,7 +899,7 @@ class Flow:
             return None
 
 
-OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "local_mesh_set", "delete_item", "mesh_write", "set_conditions", "set_domain", "settings",
+OPS = ("create_project", "add_boundary_condition", "add_goal", "add_local_mesh", "local_mesh_set", "delete_item", "mesh_write", "finish_set", "set_conditions", "set_domain", "settings",
        "activate", "clone", "delete", "solve", "goals", "info", "prepare")
 
 CLAIM_FILE = "mcp_owner.json"

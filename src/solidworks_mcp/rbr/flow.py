@@ -496,6 +496,99 @@ def flow_local_mesh_set(session, name: str, box_m=None, level: int | None = None
     return _check_local_mesh(session, reply, box, levels)
 
 
+FINISH_RULES = {"any": 0, "all": 1}
+
+
+def finish_request(rule=None, travels=None, iterations=None, cpu_s=None, goals_convergence=None,
+                   analysis_window_travels=None, goals=None, drop=()) -> dict:
+    """flow_set_finish's arguments as the worker takes them; pure. A limit left None is not
+    touched; one named in `drop` stops being a condition; 'auto' for the analysis window
+    gives it back to Flow."""
+    out = {}
+    if rule is not None:
+        if str(rule).lower() not in FINISH_RULES:
+            raise SolidWorksError("rule is 'any' (the first condition met stops the run) or 'all' (every one).")
+        out["rule"] = FINISH_RULES[str(rule).lower()]
+    for key, value, whole in (("travels", travels, False), ("iterations", iterations, True),
+                              ("cpu_s", cpu_s, False)):
+        if key in drop:
+            out[key] = None
+            continue
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0                 or (whole and int(value) != value):
+            raise SolidWorksError(f"{key} is a number above 0" + (" (whole)" if whole else "") + f", not {value!r}.")
+        out[key] = int(value) if whole else float(value)
+    unknown = sorted(set(drop) - {"travels", "iterations", "cpu_s"})
+    if unknown:
+        raise SolidWorksError(f"drop names limits to switch off: travels, iterations, cpu_s - not {unknown}.")
+    if goals_convergence is not None:
+        out["goals_convergence"] = bool(goals_convergence)
+    if analysis_window_travels is not None:
+        if analysis_window_travels == "auto":
+            out["analysis_window_travels"] = None
+        elif isinstance(analysis_window_travels, bool) or not isinstance(analysis_window_travels, (int, float)) \
+                or analysis_window_travels <= 0:
+            raise SolidWorksError("analysis_window_travels is a number of travels above 0, or 'auto'.")
+        else:
+            out["analysis_window_travels"] = float(analysis_window_travels)
+    if goals is not None:
+        if not isinstance(goals, dict) or not all(isinstance(v, bool) for v in goals.values()):
+            raise SolidWorksError("goals is {goal name: true | false} - whether the goal counts for convergence.")
+        out["goals"] = dict(goals)
+    if not out:
+        raise SolidWorksError("Nothing to set: give rule, travels, iterations, cpu_s, goals_convergence, "
+                              "analysis_window_travels, goals or drop.")
+    return out
+
+
+def finish_mismatch(finish: dict, asked: dict) -> list:
+    """Where the solver file's finish conditions (flow_case.finish_of) differ from what was set."""
+    found = []
+    rule = {v: k for k, v in FINISH_RULES.items()}
+    for key, want in asked.items():
+        if key == "goals":
+            for name, use in want.items():
+                have = (finish.get("goals", {}).get(name) or {}).get("in_convergence")
+                if have != use:
+                    found.append({"key": f"goals.{name}.in_convergence", "have": have, "want": use})
+            continue
+        if key == "rule":
+            want = rule[want]
+        have = finish.get(key)
+        if key == "analysis_window_travels" and want is None:
+            want = "auto"
+        if isinstance(want, float) and isinstance(have, (int, float)):
+            same = abs(float(have) - want) <= 1e-9 * max(1.0, abs(want))
+        else:
+            same = have == want
+        if not same:
+            found.append({"key": key, "have": have, "want": want})
+    return found
+
+
+def flow_set_finish(session, rule=None, travels=None, iterations=None, cpu_s=None, goals_convergence=None,
+                    analysis_window_travels=None, goals=None, drop=()) -> dict:
+    """Set when the active project's solver stops, then read the solver's file back."""
+    asked = finish_request(rule, travels, iterations, cpu_s, goals_convergence, analysis_window_travels, goals,
+                           tuple(drop or ()))
+    reply = _call(session, _request(session, "finish_set", finish=asked), WORKER_TIMEOUT_S)
+    config = _call(session, _request(session, "prepare")).get("config")
+    flat = flow_case.read_config(config) if config else None
+    if flat is None:
+        raise SolidWorksError(f"The finish conditions were set ({asked}) but Flow wrote no solver settings file "
+                              "to check them in.")
+    finish = flow_case.finish_of(flat)
+    found = finish_mismatch(finish, asked)
+    out = {"ok": True, "project": reply.get("project"), "finish": finish, "verified": not found,
+           "fingerprint": {"settings": flow_case.fingerprint(flat), "mesh": flow_case.fingerprint(flat, "mesh")}}
+    if found:
+        out["differences"] = found
+        out["warning"] = "The solver does not get all that was set: " + "; ".join(
+            f"{d['key']}: {d['have']} (set {d['want']})" for d in found)
+    return out
+
+
 def flow_delete_item(session, name: str) -> dict:
     """Delete a boundary condition, goal or local mesh of the active project by name."""
     if not name:
@@ -673,19 +766,23 @@ def resolve_case(case) -> tuple:
 
 
 def solve_begin(session, force: bool = False, case=None, cpus: int | None = None, record: bool = True,
-                mesh_only: bool = False) -> dict:
+                mesh_only: bool = False, resume: bool = False) -> dict:
     """On the COM thread: save (Flow solves the project of the file on disk), switch Flow's
     questions off for the run, and return the worker request. solve_end undoes the switch.
 
     force: solve although the project's folder holds another model's / PC's calculation.
     case: hold the project's solver settings against this case before meshing and refuse
-    when they differ; cpus: the number of solver threads (None: Flow's own choice)."""
+    when they differ; cpus: the number of solver threads (None: Flow's own choice);
+    resume: go on from the present results (no new mesh)."""
+    if mesh_only and resume:
+        raise SolidWorksError("mesh_only builds a new mesh; resume goes on with the present one - not both.")
     model, _path = _document(session)
     loaded, case_path = resolve_case(case)
     if cpus is not None and (int(cpus) != cpus or not 1 <= int(cpus) <= 256):
         raise SolidWorksError("cpus is the number of solver threads, a whole number from 1.")
     request = _request(session, "solve", force=bool(force), server=server_version(), cpus=cpus,
-                       case_path=case_path, record=bool(record) and not mesh_only, mesh_only=bool(mesh_only))
+                       case_path=case_path, record=bool(record) and not mesh_only, mesh_only=bool(mesh_only),
+                       resume=bool(resume))
     request["geometry"] = geometry_of(session) if request["record"] else None
     model.Save3(1, 0, 0)
     silent_on(session)
@@ -822,10 +919,10 @@ def mesh_only_answer(reply: dict, directory: str | None) -> dict:
 
 
 def flow_solve(session, timeout_s: float = SOLVE_TIMEOUT_S, force: bool = False, case=None,
-               cpus: int | None = None, mesh_only: bool = False) -> dict:
+               cpus: int | None = None, mesh_only: bool = False, resume: bool = False) -> dict:
     """The whole solve in one blocking call (scripts and tests); the MCP tool runs
     solve_begin / solve_run / solve_end itself so that the COM thread is free meanwhile."""
-    request = solve_begin(session, force, case, cpus, mesh_only=mesh_only)
+    request = solve_begin(session, force, case, cpus, mesh_only=mesh_only, resume=resume)
     seen = {}
     try:
         reply = solve_run(request, lambda e: seen.update(e) if e.get("event") == "started" else None,
