@@ -57,8 +57,11 @@ AXES = ("x", "y", "z")
 # ComputationalDomainSize is "xmin ymin zmin xmax ymax zmax"
 DOMAIN_ORDER = ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")
 # ComputationalDomainSidesBCTypes: one code per face of the domain (0 = the default condition)
-SIDES_BC_ORDER = DOMAIN_ORDER
-SIDE_BC_NAMES = {0: "default"}
+# ComputationalDomainSidesBCTypes lists the faces in pairs per axis - not in the order of
+# ComputationalDomainSize: symmetry on X min and X max reads "2 2 0 0 0 0" (Flow 2025 SP3,
+# set in the GUI and read from the file on 2026-12-08)
+SIDES_BC_ORDER = ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")
+SIDE_BC_NAMES = {0: "default", 2: "symmetry"}
 MESH_SCALARS = (
     "Nx", "Ny", "Nz", "CaptureLevel", "CellPerGap", "ChannelRefinementMethod", "EnableThinChannelRefinement",
     "MaxThinChannelRefinementLevel", "EnableMaximumChannelsThickness", "MaximumChannelsThickness",
