@@ -302,3 +302,17 @@ def test_mesh_only_and_resume_do_not_go_together():
 def test_the_worker_sets_finish_conditions():
     from solidworks_mcp.rbr import flow_worker
     assert "finish_set" in flow_worker.OPS
+
+
+def test_flow_s_adaptive_refinement_lists_written_at_meshing_leave_the_fingerprints_alone():
+    before = flat_of(config(extra=EMPTY_LISTS + '\n<LocalSAR_UseLocalMeshSettLevels size="0"> </LocalSAR_UseLocalMeshSettLevels>'))
+    meshed = flat_of(config(extra=(
+        '<LocalSAR_LocalMeshSettLevels size="2"> 0 0 </LocalSAR_LocalMeshSettLevels>\n'
+        '<LocalSAR_LocalMeshSettUuids size="2"> aaaa bbbb </LocalSAR_LocalMeshSettUuids>\n'
+        '<LocalSAR_UseLocalMeshSettLevels size="2"> 0 0 </LocalSAR_UseLocalMeshSettLevels>')))
+    used = flat_of(config(extra=(
+        '<LocalSAR_LocalMeshSettLevels size="2"> 2 0 </LocalSAR_LocalMeshSettLevels>\n'
+        '<LocalSAR_UseLocalMeshSettLevels size="2"> 1 0 </LocalSAR_UseLocalMeshSettLevels>')))
+    for scope in ("all", "mesh"):
+        assert fc.fingerprint(meshed, scope) == fc.fingerprint(before, scope)
+    assert fc.fingerprint(used) != fc.fingerprint(before)

@@ -5,8 +5,25 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed (rbr 1.19.1) - Flow: finish conditions reach the solver; continue reports success; fingerprints steady
+Verified live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-08, a scratch box part).
+
+- `flow_set_finish`: the EFD API hands out a COPY of the calculation control options; they are
+  now applied back (`IProject.ApplyCalculationControlOptions`), else the solver file kept the old
+  conditions. A goal's `UseInConvergence` takes effect at once. Read back from a fresh copy.
+- `flow_continue`: `Solve3` answers False on a continued run that went well (the solver ran with
+  `/continue` to the new limit); success is now judged by the iterations, and the answer gives
+  `resumed` {iterations_from, iterations_to}.
+- Fingerprints: Flow writes `ConvergenceOptions/LocalSAR_*` (adaptive refinement per local mesh,
+  all off, with per-project UUIDs) only when it meshes, so a project with a local mesh changed
+  its settings and mesh fingerprints between set-up and solve. While all of them are off they now
+  read as the empty lists Flow writes before meshing; fingerprints of projects without a local
+  mesh, and of ones taken before meshing, are unchanged.
+- `flow_local_mesh_set` and `flow_delete_item` (1.18.0) checked live: box, levels and channel
+  switch reach the solver file; a deleted local mesh is gone from it.
+
 ### Added (rbr 1.19.0) - Flow: when the solver stops, and going on from the present results
-Unit-tested; not yet run live.
+Unit-tested; run live in 1.19.1, which fixes two things found there.
 
 - `flow_set_finish(rule, travels, iterations, cpu_s, goals_convergence, analysis_window_travels,
   goals, drop)`: sets the finish conditions through the EFD API (`IFinishingConditions`) and which
