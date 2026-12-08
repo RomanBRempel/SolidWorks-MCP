@@ -5,6 +5,12 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed (rbr 1.17.1) - Flow: the domain's face conditions read in the right order; symmetry named
+- `ComputationalDomainSidesBCTypes` lists the faces in pairs per axis (xmin, xmax, ymin, ymax,
+  zmin, zmax), not in the order of `ComputationalDomainSize`: symmetry set in the GUI on X min and
+  X max reads "2 2 0 0 0 0". `domain_bc` had shown the second X face as ymin. Code 2 is now named
+  `symmetry`. Fingerprints are unchanged (they hash the raw entry).
+
 ### Added (rbr 1.17.0) - Flow: the global mesh's refinement and cell counts written; a mesh-only run
 Verified with unit tests and live on SOLIDWORKS Flow Simulation 2025 SP3 (2026-12-08, a scratch box part).
 

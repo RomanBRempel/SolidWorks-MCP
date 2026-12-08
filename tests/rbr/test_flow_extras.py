@@ -76,6 +76,13 @@ def test_a_symmetry_face_enters_the_mesh_fingerprint_and_the_case():
     assert fc.check_case(plain, case, "mesh")
 
 
+def test_the_face_conditions_go_in_pairs_per_axis_and_2_is_symmetry():
+    # symmetry set in the GUI on X min and X max only
+    both_x = flat_of(config(extra=SIDES_DEFAULT.replace("> 0 0 0 0 0 0", "> 2 2 0 0 0 0")))
+    assert fc.domain_bc_of(both_x) == {"xmin": "symmetry", "xmax": "symmetry", "ymin": "default",
+                                       "ymax": "default", "zmin": "default", "zmax": "default"}
+
+
 def test_local_mesh_entries_enter_the_mesh_fingerprint():
     plain = flat_of(config(extra=EMPTY_LISTS))
     local = flat_of(config(extra='<LocalSAR_LocalMeshSettLevels size="1"> 3 </LocalSAR_LocalMeshSettLevels>'))
