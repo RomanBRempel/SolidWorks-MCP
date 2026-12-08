@@ -5,6 +5,28 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (rbr 1.19.0) - Flow: when the solver stops, and going on from the present results
+Unit-tested; not yet run live.
+
+- `flow_set_finish(rule, travels, iterations, cpu_s, goals_convergence, analysis_window_travels,
+  goals, drop)`: sets the finish conditions through the EFD API (`IFinishingConditions`) and which
+  goals count for convergence (`IGoal.UseInConvergence`), then has Flow write the solver's settings
+  file and holds it against what was asked (`verified`, `differences`). Only what is given changes.
+  With rule `all` every condition must hold, so a travels limit acts as a minimum. A goal's
+  criterion (auto % or a value) has no API setter: it is read, not written.
+- `flow_continue`: goes on solving from the present results (no new mesh, `TakePrevResults`) until
+  the finish conditions hold; it runs and is recorded as `flow_solve` is.
+- The solver file's finish conditions are read into a case's extras (`finish`); they were already
+  part of the settings fingerprint.
+
+### Added (rbr 1.18.0) - Flow: change or delete a local mesh; the gap of a manual mesh in flow_info
+- `flow_local_mesh_set(name, box_m, level, fluid_level, solid_level, partial_level, channels)`:
+  changes an existing local mesh in place (NIK: the item's level parameters, `SetCuboid`) and holds
+  it against the solver's settings file, as `flow_add_local_mesh` does.
+- `flow_delete_item(name)`: deletes a local mesh, boundary condition or goal by name (`IFeature.Delete`).
+- `flow_info` reads the minimum gap from the classic API as well: NIK lists it only in the
+  automatic mode, so a manual mesh with a gap showed "automatic". It also gives `automatic_mesh`.
+
 ### Fixed (rbr 1.17.1) - Flow: the domain's face conditions read in the right order; symmetry named
 - `ComputationalDomainSidesBCTypes` lists the faces in pairs per axis (xmin, xmax, ymin, ymax,
   zmin, zmax), not in the order of `ComputationalDomainSize`: symmetry set in the GUI on X min and

@@ -29,7 +29,7 @@ from . import (apiref, assembly, batch, bodies as bodies_mod, cavity, chain, con
 
 __all__ = ["register"]
 
-RBR_VERSION = "1.17.1"
+RBR_VERSION = "1.19.0"
 
 INSTRUCTIONS = """
 
@@ -1575,6 +1575,25 @@ def register(server) -> None:
                             partial_level, channels, timeout_s=660)
 
     @mcp.tool()
+    async def flow_local_mesh_set(name: str, box_m: dict | list | None = None, level: int | None = None,
+                                  fluid_level: int | None = None, solid_level: int | None = None,
+                                  partial_level: int | None = None, channels: bool | None = None) -> dict:
+        """Change an existing local mesh of the active Flow project in place, by name: its
+        refinement levels (level / fluid_level / partial_level / solid_level as in
+        flow_add_local_mesh), its box (box_m, all six sides) and/or its channel switch. What
+        is not given stays. Checked like flow_add_local_mesh: solver, verified, differences,
+        fingerprints."""
+        return await _timed(flow.flow_local_mesh_set, session, name, box_m, level, fluid_level, solid_level,
+                            partial_level, channels, timeout_s=660)
+
+    @mcp.tool()
+    async def flow_delete_item(name: str) -> dict:
+        """Delete one item of the active Flow project by name - a local mesh, boundary
+        condition or goal (flow_info lists them). Cannot be undone; the reply gives the items
+        left and the new fingerprints."""
+        return await _timed(flow.flow_delete_item, session, name, timeout_s=660)
+
+    @mcp.tool()
     async def flow_set_conditions(velocity_mps: list | None = None, pressure_pa: float | None = None,
                                   temperature_k: float | None = None, mesh_level: int | None = None,
                                   domain_m: dict | list | None = None, min_gap_mm: float | None = None) -> dict:
@@ -1618,6 +1637,34 @@ def register(server) -> None:
         return await _timed(flow.flow_delete, session, name, force, timeout_s=330)
 
     @mcp.tool()
+    async def flow_set_finish(rule: str | None = None, travels: float | None = None, iterations: int | None = None,
+                              cpu_s: float | None = None, goals_convergence: bool | None = None,
+                              analysis_window_travels: float | str | None = None, goals: dict | None = None,
+                              drop: list | None = None) -> dict:
+        """Set when the active Flow project's solver stops (Calculation Control Options >
+        Finish), then read the solver's settings file back: finish {rule, travels, iterations,
+        cpu_s, goals_convergence, analysis_window_travels, goals {name: {in_convergence,
+        criteria}}}, verified, differences, fingerprints.
+        rule: 'any' (the first condition met stops the run) or 'all' (every one must hold -
+        a limit then acts as a MINIMUM: rule 'all' + travels 2.2 + goals_convergence runs at
+        least 2.2 travels and until the goals converge). travels / iterations / cpu_s: set a
+        limit and make it a condition; drop: ['iterations', ...] stops one being a condition.
+        analysis_window_travels: a number, or 'auto'. goals {name: true | false}: whether the
+        goal counts for convergence (its criterion stays Flow's). Only what is given changes.
+        These are part of the settings fingerprint and of a case (finish), so a case holds them.
+        Then flow_continue goes on from the present results."""
+        return await _timed(flow.flow_set_finish, session, rule, travels, iterations, cpu_s, goals_convergence,
+                            analysis_window_travels, goals, drop or (), timeout_s=660)
+
+    @mcp.tool()
+    async def flow_continue(timeout_s: float = 120.0, case: str | None = None, force: bool = False,
+                            cpus: int | None = None) -> dict:
+        """Go on solving the active Flow project from its present results - no new mesh, no
+        fresh start - until its finish conditions (flow_set_finish) hold. Answers and runs as
+        flow_solve does (job_id, flow_status, get_job; the run is recorded)."""
+        return await _solve(timeout_s, case, force, cpus, False, True)
+
+    @mcp.tool()
     async def flow_solve(timeout_s: float = 120.0, case: str | None = None, force: bool = False,
                          cpus: int | None = None, mesh_only: bool = False) -> dict:
         """Save the document, mesh and solve the active Flow project, and return its goals
@@ -1644,10 +1691,13 @@ def register(server) -> None:
         gives cells (the solve's Total cells for solids that do not conduct heat), cells_fluid,
         cells_solid instead of goals;
         nothing is recorded in the registry. case and force work as for a solve."""
+        return await _solve(timeout_s, case, force, cpus, mesh_only, False)
+
+    async def _solve(timeout_s, case, force, cpus, mesh_only, resume) -> dict:
         if worker is None:
             return {"ok": False, "error": "SolidWorks tools only work on Windows with SolidWorks."}
         def begin(s):
-            return flow.solve_begin(s, force, case, cpus, mesh_only=mesh_only)
+            return flow.solve_begin(s, force, case, cpus, mesh_only=mesh_only, resume=resume)
         begin.__name__ = "flow_solve"      # the journal's and the guard's name for the call
 
         begun = await _timed(begin, session, timeout_s=120)

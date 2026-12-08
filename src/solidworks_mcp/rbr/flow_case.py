@@ -283,10 +283,54 @@ def local_meshes_of(flat: dict) -> list:
         i += 1
 
 
+CONVERGENCE = ROOT + "ConvergenceOptions[0]/"
+
+
+def finish_of(flat: dict) -> dict:
+    """When the solver stops, as its settings file says: {rule: any | all, travels, iterations,
+    cpu_s (None = not a condition), goals_convergence, analysis_window_travels ('auto' or a
+    number), goals: {name: {in_convergence, criteria: 'auto <p>%' | value}}}; {} without them.
+
+    With rule 'all' every condition must hold, so travels then acts as a minimum."""
+    def g(key):
+        return flat.get(CONVERGENCE + key)
+
+    if g("FinishCond") is None:
+        return {}
+
+    def limit(use, value):
+        return _number(g(value)) if g(use) == "1" else None
+
+    out = {"rule": "all" if g("FinishCond") == "1" else "any",
+           "travels": limit("UseMaxDV", "MaxDV"),
+           "travels_manual": g("UseManualMaxDV") == "1",
+           "iterations": limit("UseMaxIter", "MaxIter"),
+           "cpu_s": limit("UseMaxCPUTime", "MaxCPUTime"),
+           "goals_convergence": g("UseConv") == "1",
+           "analysis_window_travels": _number(g("AnalWnd")) if g("UseManualAnalWnd") == "1" else "auto",
+           "goals": {}}
+    i = 0
+    while True:
+        base = f"{CONVERGENCE}GoalsInfo[0]/GoalInfo[{i}]/"
+        if base + "Name" not in flat:
+            break
+        auto = flat.get(base + "CriteriaType") == "0"
+        out["goals"][flat[base + "Name"]] = {
+            "in_convergence": flat.get(base + "Goal_Use_In_Convergence") == "1",
+            "criteria": f"auto {_number(flat.get(base + 'CriteriaPercentage'))}%" if auto
+            else _number(flat.get(base + "Criteria"))}
+        i += 1
+    return out
+
+
 def extras_of(flat: dict) -> dict:
     """What a project has beyond the plain setup, for people to read: {domain_bc} when a face
-    of the domain is not the default (symmetry), {local_meshes} when it has local meshes."""
+    of the domain is not the default (symmetry), {local_meshes} when it has local meshes,
+    {finish}: when the solver stops."""
     out = {}
+    finish = finish_of(flat)
+    if finish:
+        out["finish"] = finish
     if has_domain_bc(flat):
         out["domain_bc"] = domain_bc_of(flat)
     meshes = local_meshes_of(flat)
