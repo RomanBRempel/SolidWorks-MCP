@@ -29,7 +29,7 @@ from . import (apiref, assembly, batch, bodies as bodies_mod, cavity, chain, con
 
 __all__ = ["register"]
 
-RBR_VERSION = "1.19.0"
+RBR_VERSION = "1.19.1"
 
 INSTRUCTIONS = """
 

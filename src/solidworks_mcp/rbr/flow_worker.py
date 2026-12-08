@@ -62,6 +62,7 @@ EFD_GLOBAL_MESH = 1  # IGeneralSettings.GetDefaultMeshSettings: the project's gl
 EFD_FINISH = "{7CB965D5-5E35-4E02-AB2B-43956BB93B51}"   # IFinishingConditions
 EFD_GOAL = "{F88200BF-D4D7-4960-85F4-C552D887752D}"     # IGoal
 EFD_FEATURES = "{C28AB0EA-E3C1-44AA-A972-A35DE9CBEC04}" # IProjectFeatures
+EFD_PROJECT = "{1FE8ECDE-4814-4F2D-99C4-A46216B64114}"  # IProject
 LOG = os.path.join(os.environ.get("TEMP", ""), "ngp.log")
 
 
@@ -485,8 +486,9 @@ class Flow:
         (IGoal.UseInConvergence). request["finish"]: {rule 0 | 1, travels, iterations, cpu_s
         (a number, or None to drop the condition), goals_convergence, analysis_window_travels
         (a number, or None for Flow's own), goals {name: bool}}; only the keys given change."""
-        proj = self.efd_project()
-        fin = self.efd_as(proj.GetCalculationControlOptions().GetFinishConditions(), EFD_FINISH)
+        proj = self.efd_as(self.efd_project(), EFD_PROJECT)
+        options = proj.GetCalculationControlOptions()     # a copy: applied back below
+        fin = self.efd_as(options.GetFinishConditions(), EFD_FINISH)
         f = request["finish"]
         if "rule" in f:
             fin.SetFinishCondition(int(f["rule"]))
@@ -511,6 +513,7 @@ class Flow:
             if window is not None:
                 fin.SetAnalysisWndUnit(0)   # travels, as the settings file's AnalWndUnits 0
                 fin.SetAnalysisWnd(float(window))
+        proj.ApplyCalculationControlOptions(options, True)
         goals = {}
         if f.get("goals"):
             features = self.efd_as(proj.GetFeatures(), EFD_FEATURES)
@@ -518,9 +521,10 @@ class Flow:
                 g = features.GetFeatureByName1(name)
                 if g is None:
                     raise Refused(f"The project has no goal '{name}'." + (f" Set: {goals}." if goals else ""))
-                g = self.efd_as(g, EFD_GOAL)
-                g.put_UseInConvergence(bool(use))
-                goals[name] = bool(g.get_UseInConvergence())
+                goal = self.efd_as(g, EFD_GOAL)
+                goal.put_UseInConvergence(bool(use))        # takes effect at once (verified)
+                goals[name] = bool(self.efd_as(features.GetFeatureByName1(name), EFD_GOAL).get_UseInConvergence())
+        fin = self.efd_as(proj.GetCalculationControlOptions().GetFinishConditions(), EFD_FINISH)
         return {"project": self.active_name(), "read_back": {
             "rule": fin.GetFinishCondition(), "use_travels": fin.GetUseMaxTravels(), "travels": fin.GetMaxTravels(),
             "use_iterations": fin.GetUseMaxIter(), "iterations": fin.GetMaxIter(),
@@ -787,7 +791,8 @@ class Flow:
             return reply
         if request.get("resume"):
             # go on from the present results: no new mesh, no fresh start
-            if not self.last_results(proj):
+            before = self.last_results(proj)
+            if not before:
                 raise Refused(f"Project '{proj.Name}' has no results to go on from: flow_solve it first.")
             params = self.wrap(proj.CreateSolveParameters(), "ISolveParameters")
             params.BuildMesh, params.Recalculate, params.CloseMonitor = False, False, True
@@ -795,6 +800,11 @@ class Flow:
             if request.get("cpus"):
                 params.cpus = int(request["cpus"])
             solved = proj.Solve3(params)
+            # Solve3 answers False on a continued run that went well (verified: the solver ran
+            # with /continue to the new iteration limit): judge by the iterations instead
+            after = self.last_results(proj) or {}
+            resumed = {"iterations_from": before["iterations"], "iterations_to": after.get("iterations")}
+            solved = solved or (after.get("iterations") or 0) > before["iterations"]
         elif request.get("cpus"):
             params = self.wrap(proj.CreateSolveParameters(), "ISolveParameters")
             params.BuildMesh, params.Recalculate, params.CloseMonitor = True, True, True
@@ -806,6 +816,8 @@ class Flow:
             raise Refused(self.rebuild_error(proj, offset, "Flow did not solve"))
         reply = self.goals({"service": False}, proj)
         reply["solve_s"] = round(time.time() - t0, 1)
+        if request.get("resume"):
+            reply["resumed"] = resumed
         loaded = self.load_in_solidworks(proj)
         if loaded:
             reply["results_loaded"] = loaded

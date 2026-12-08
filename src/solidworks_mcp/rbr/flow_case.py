@@ -351,12 +351,37 @@ def mesh_keys(flat: dict) -> dict:
     if has_domain_bc(flat):
         keep[SIDES_BC] = flat[SIDES_BC]
     keep.update(local_mesh_entries(flat))
+    if _local_sar_off(flat):
+        keep = {k: v for k, v in keep.items() if not LOCAL_SAR.search(k.split("@")[0])}
     return keep
 
 
+LOCAL_SAR = re.compile(r"(^|/)LocalSAR_\w+$")
+
+
+def _local_sar_off(flat: dict) -> bool:
+    """Flow writes LocalSAR_* (the solution-adaptive refinement of each local mesh) only once
+    it meshes, all off by default (verified 2026-12-08): before the mesh they are absent, so
+    while every one is off they are not settings - else the fingerprint of a project would
+    change between setting it up and solving it."""
+    use = [v for k, v in flat.items() if k.endswith("LocalSAR_UseLocalMeshSettLevels")]
+    return bool(use) and all(set(str(v).split()) <= {"0"} for v in use)
+
+
 def stable(flat: dict) -> dict:
-    """The settings without names, ids, paths and message texts."""
-    return {k: v for k, v in flat.items() if not VOLATILE.search(k)}
+    """The settings without names, ids, paths and message texts. LocalSAR_* entries that are
+    all off read as the empty lists Flow writes before it meshes."""
+    off = _local_sar_off(flat)
+    out = {}
+    for k, v in flat.items():
+        if VOLATILE.search(k):
+            continue
+        if off and LOCAL_SAR.search(k.split("@")[0]):
+            if k.endswith("@size"):
+                out[k] = "0"
+            continue
+        out[k] = v
+    return out
 
 
 def _canonical(value: str) -> str:
