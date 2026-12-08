@@ -1260,6 +1260,9 @@ def flow_mesh_set(session, spec: dict, force: bool = False) -> dict:
                 f"The mesh of '{name}' is not the specified one in {len(found)} place(s): {shown}"
                 f"{' ...' if len(found) > 8 else ''}. Written: {done or 'nothing'}. "
                 + (reply["not_written"] + " " if reply.get("not_written") else "")
+                + ("Cell counts were written, and Flow fits them to the control planes: the count it can make "
+                   "is the one shown. " if "cells" in done.get("written", ()) and any(
+                       d["key"] == "cells" for d in found) else "")
                 + "Control planes (their cells and ratios) and the switches no API writes come with the project "
                 "or template a project is made from - make the project with flow_create_from_case (a clone of "
                 "the reference project, or a template made from it).")
